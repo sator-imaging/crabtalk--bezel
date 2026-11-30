@@ -22,7 +22,7 @@ use std::{borrow::Cow, ops::Range, time::Duration};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Global,
-    GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, Pixels, Point, SharedString, Style, Task, TextRun, UTF16Selection,
     UnderlineStyle, Window, WrappedLine, actions, div, fill, prelude::*, px, relative,
 };
@@ -376,9 +376,12 @@ pub enum EditKind {
 /// A text field. [`Shape`] decides whether it is one line or many; everything
 /// else about it is the same either way.
 pub struct TextField {
+    pub text_color: Option<Hsla>,
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
+    /// What assistive technology and [`crate::automation`] call the field.
+    label: Option<SharedString>,
     shape: Shape,
     /// The case every edit is put through — see [`Case`].
     case: Case,
@@ -456,9 +459,11 @@ impl TextField {
             // A field is a tab stop from birth; a stateless control needs
             // `focus::focusable` because its handle lives in the caller.
             focus_handle: cx.focus_handle().tab_stop(true),
+            text_color: None,
             frame: true,
             content: "".into(),
             placeholder: "".into(),
+            label: None,
             shape: Shape::Line,
             case: Case::default(),
             selected_range: 0..0,
@@ -503,6 +508,13 @@ impl TextField {
 
     pub fn with_placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
         self.placeholder = placeholder.into();
+        self
+    }
+
+    /// The field's accessible name, for a field whose visible label is beside
+    /// it rather than inside it. It paints nothing.
+    pub fn with_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
         self
     }
 

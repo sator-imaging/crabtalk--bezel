@@ -14,7 +14,7 @@ pub struct SourceText {
     code: Arc<str>,
     ranges: Rc<[Range<usize>]>,
     hashes: Rc<[u64]>,
-    spans: Option<Rc<[Span]>>,
+    spans: Option<Highlights>,
     /// Moved by every edit and rehighlight. A [`SpanJob`] carries the one it
     /// was taken at.
     generation: u64,
@@ -100,7 +100,9 @@ impl SourceText {
     /// and the [`Self::set_spans`] that follows it, the spans from before the
     /// edit, shifted past it, and none over the bytes it replaced.
     pub fn spans(&self) -> Option<&[(Range<usize>, theme::HighlightKind)]> {
-        self.spans.as_deref()
+        self.spans
+            .as_ref()
+            .map(|highlights| highlights.spans.as_ref())
     }
 
     /// Make the text `code`. The change is taken to be the one run of bytes
@@ -160,7 +162,7 @@ impl SourceText {
                     .map(|range| shift(range.start)..shift(range.end)),
             )
             .collect();
-        self.spans = self.spans.as_ref().map(|spans| {
+        self.spans = self.spans().map(|spans| {
             let mut kept = Vec::with_capacity(spans.len());
             for (range, kind) in spans.iter() {
                 if range.start < prefix {
@@ -282,6 +284,7 @@ fn splice<T: Clone>(old: &[T], cut: Range<usize>, new: impl IntoIterator<Item = 
 /// Set at [`Typography::body`]'s size and leading, in [`Theme::font_body`].
 pub fn render_source(source: &SourceText, editing: Editing, cx: &mut App) -> AnyElement {
     let code: &str = &source.code;
+    let mut theme = editing.theme(cx);
     let Editing {
         selection,
         caret_on,
@@ -292,7 +295,6 @@ pub fn render_source(source: &SourceText, editing: Editing, cx: &mut App) -> Any
         scroll,
         ..
     } = editing;
-    let mut theme = Theme::of(cx).clone();
     theme.font_mono = theme.font_body.clone();
     let mut typography = typography.unwrap_or_else(|| cx.typography());
     typography.code = typography.body;
@@ -348,7 +350,7 @@ pub fn render_source(source: &SourceText, editing: Editing, cx: &mut App) -> Any
         return div()
             .flex()
             .flex_col()
-            .child(code_body(0, underlay, over, lines, &typography, true))
+            .child(code_body(0, underlay, over, lines, &typography, None))
             .into_any_element();
     };
 
@@ -382,8 +384,7 @@ pub fn render_source(source: &SourceText, editing: Editing, cx: &mut App) -> Any
         build: Box::new(move |index, window, _| {
             let span = ranges[index].clone();
             let paint = paint.hollow(!window.is_window_active());
-            let (styled, runs) =
-                code_line(&code[span.clone()], span.start, spans.as_deref(), &theme);
+            let (styled, runs) = code_line(&code[span.clone()], span.start, spans.as_ref(), &theme);
             let layout = styled.layout().clone();
             let sink = sink.clone();
             let over = {

@@ -8,15 +8,15 @@
 //! than an enum for the same reason — an app's own kind is a renderer away, not
 //! a fork of the format.
 
-use std::collections::HashMap;
-
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 
 pub const TEXT: &str = "text";
 pub const FILE: &str = "file";
 pub const LINK: &str = "link";
 pub const GROUP: &str = "group";
+pub const TEXT_SIZE: f32 = 16.;
 
 /// The version [`Canvas::to_json`] stamps: the release of bezel that wrote it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -36,7 +36,7 @@ pub struct Canvas {
     pub extra: Map<String, Value>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Node {
     pub id: String,
@@ -56,6 +56,10 @@ pub struct Node {
     pub color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_mode: Option<TextMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     /// Starts with `#`.
@@ -100,6 +104,8 @@ pub struct Edge {
     pub color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f32>,
     /// Where it runs, end to end, in canvas units. Empty leaves the route to
     /// its kind.
     #[serde(
@@ -113,6 +119,88 @@ pub struct Edge {
     pub style: Option<Stroke>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextMode {
+    Card,
+    Label,
+}
+
+impl PartialEq for Node {
+    fn eq(&self, other: &Self) -> bool {
+        (self.x, self.y) == (other.x, other.y) && self.content() == other.content()
+    }
+}
+
+impl Node {
+    /// The side of its box that faces `at`, along whichever axis `at` lies
+    /// further out on from its centre.
+    pub fn side_facing(&self, at: (f32, f32)) -> Side {
+        let dx = at.0 - (self.x as f32 + self.width as f32 / 2.);
+        let dy = at.1 - (self.y as f32 + self.height as f32 / 2.);
+        match (dx.abs() >= dy.abs(), dx >= 0., dy >= 0.) {
+            (true, true, _) => Side::Right,
+            (true, false, _) => Side::Left,
+            (false, _, true) => Side::Bottom,
+            (false, _, false) => Side::Top,
+        }
+    }
+
+    pub(crate) fn content(&self) -> impl PartialEq + '_ {
+        let Self {
+            id,
+            kind,
+            x: _,
+            y: _,
+            width,
+            height,
+            color,
+            text,
+            font_size,
+            text_mode,
+            file,
+            subpath,
+            url,
+            label,
+            background,
+            background_style,
+            shape,
+            extra,
+        } = self;
+
+        (
+            (id, kind, width, height, color, text, font_size, text_mode),
+            (
+                file,
+                subpath,
+                url,
+                label,
+                background,
+                background_style,
+                shape,
+                extra,
+            ),
+        )
+    }
+
+    pub fn is_label(&self) -> bool {
+        self.kind == TEXT && self.text_mode == Some(TextMode::Label)
+    }
+
+    pub fn text_size(&self) -> f32 {
+        text_size(self.font_size)
+    }
+
+    pub fn scale(&mut self, factor: f32) {
+        if !factor.is_finite() || factor <= 0. {
+            return;
+        }
+        self.font_size = Some(self.text_size() * factor);
+        self.width = (self.width as f32 * factor).round().max(1.) as i64;
+        self.height = (self.height as f32 * factor).round().max(1.) as i64;
+    }
 }
 
 /// The outline a node paints.
@@ -181,6 +269,14 @@ impl Canvas {
         self.nodes.iter().position(|node| node.id == id)
     }
 
+    pub(crate) fn node_indices(&self) -> HashMap<&str, usize> {
+        let mut indices = HashMap::with_capacity(self.nodes.len());
+        for (index, node) in self.nodes.iter().enumerate() {
+            indices.entry(node.id.as_str()).or_insert(index);
+        }
+        indices
+    }
+
     pub fn node(&self, id: &str) -> Option<&Node> {
         self.nodes.iter().find(|node| node.id == id)
     }
@@ -222,7 +318,24 @@ impl Canvas {
     }
 }
 
+fn text_size(size: Option<f32>) -> f32 {
+    size.filter(|size| size.is_finite() && *size > 0.)
+        .unwrap_or(TEXT_SIZE)
+}
+
 impl Edge {
+    /// The marks at its start and its end, as they are drawn.
+    pub fn ends(&self) -> (End, End) {
+        (
+            self.from_end.unwrap_or(End::None),
+            self.to_end.unwrap_or(End::Arrow),
+        )
+    }
+
+    pub fn text_size(&self) -> f32 {
+        text_size(self.font_size)
+    }
+
     pub fn new(id: impl Into<String>, from: impl Into<String>, to: impl Into<String>) -> Self {
         Self {
             id: id.into(),

@@ -18,11 +18,13 @@ pub(super) fn code_lines(
     // no highlighter installed paints the same block in one plain run.
     // Markdown is the one language this crate can colour on its own, which is
     // what a source view is painted with where no highlighter reaches.
-    let spans = crate::fence::highlight::spans(cx, language, code).or_else(|| {
-        language
-            .filter(|language| crate::source::is_markdown(language))
-            .map(|_| crate::source::spans(code))
-    });
+    let spans = crate::fence::highlight::spans(cx, language, code)
+        .or_else(|| {
+            language
+                .filter(|language| crate::source::is_markdown(language))
+                .map(|_| crate::source::spans(code))
+        })
+        .map(Highlights::from);
     // Each source line's own layout, with the slice of the code it covers —
     // the caret and a click both resolve through these. A wrapped line is
     // several rows of one layout, which is the case `range_rects` already
@@ -35,7 +37,7 @@ pub(super) fn code_lines(
         .map(|line| {
             let start = offset;
             offset += line.len() + 1;
-            let (styled, runs) = code_line(line, start, spans.as_deref(), theme);
+            let (styled, runs) = code_line(line, start, spans.as_ref(), theme);
             rows.push((start..start + line.len(), styled.layout().clone(), runs));
             styled.into_any_element()
         })
@@ -81,6 +83,40 @@ pub(super) fn code_lines(
 /// A highlighted byte range of a text.
 pub(super) type Span = (Range<usize>, theme::HighlightKind);
 
+#[derive(Clone)]
+pub(super) struct Highlights {
+    pub spans: Rc<[Span]>,
+    ordered: bool,
+}
+
+impl From<Vec<Span>> for Highlights {
+    fn from(spans: Vec<Span>) -> Self {
+        let ordered = spans.windows(2).all(|pair| {
+            let (first, second) = (&pair[0].0, &pair[1].0);
+            first.start <= second.start && first.end <= second.end
+        });
+        Self {
+            spans: spans.into(),
+            ordered,
+        }
+    }
+}
+
+impl Highlights {
+    fn within(&self, start: usize, end: usize) -> impl Iterator<Item = &Span> {
+        let spans = if self.ordered {
+            let first = self.spans.partition_point(|(range, _)| range.end <= start);
+            let rest = &self.spans[first..];
+            &rest[..rest.partition_point(|(range, _)| range.start < end)]
+        } else {
+            &self.spans
+        };
+        spans
+            .iter()
+            .filter(move |(range, _)| range.end > start && range.start < end)
+    }
+}
+
 /// One line of code, coloured by the spans over the text it came from, and
 /// its runs.
 ///
@@ -89,7 +125,7 @@ pub(super) type Span = (Range<usize>, theme::HighlightKind);
 pub(super) fn code_line(
     line: &str,
     start: usize,
-    spans: Option<&[Span]>,
+    spans: Option<&Highlights>,
     theme: &Theme,
 ) -> (StyledText, Vec<TextRun>) {
     let mono = font(theme.font_mono.clone());
@@ -105,7 +141,7 @@ pub(super) fn code_line(
     let mut pos = 0usize;
     if let Some(spans) = spans {
         let end = start + line.len();
-        for (range, kind) in spans.iter().filter(|(r, _)| r.end > start && r.start < end) {
+        for (range, kind) in spans.within(start, end) {
             let s = range.start.clamp(start, end) - start;
             let e = range.end.min(end) - start;
             if s > pos {
@@ -268,14 +304,22 @@ pub(super) fn code_block(
 ) -> AnyElement {
     let ix = overlay.block;
     let (underlay, over, lines) = code_lines(language, code, overlay, typography, theme, cx);
-    let body = code_body(
-        ix,
-        underlay,
-        over,
-        lines,
-        typography,
-        cx.markdown_layout().wrap_code,
-    );
+    let wrap = cx.markdown_layout().wrap_code;
+    let scroll = (!wrap).then(|| {
+        let scroll = window
+            .use_keyed_state(
+                SharedString::from(format!("md-code-scroller-{ix}")),
+                cx,
+                |_, _| gpui::ScrollHandle::new(),
+            )
+            .read(cx)
+            .clone();
+        if let Some(layouts) = overlay.layouts {
+            layouts.record_fence(ix, scroll.clone());
+        }
+        scroll
+    });
+    let body = code_body(ix, underlay, over, lines, typography, scroll.as_ref());
 
     fence_panel(theme)
         // The band is unconditional: it is where the copy button already floats,
@@ -315,14 +359,15 @@ pub(super) fn code_block(
         .into_any_element()
 }
 
-/// The lines of a fence, wrapped to the block or scrolling sideways under it.
+/// The lines of a fence: wrapped to the block, or scrolling sideways under
+/// `scroll`.
 pub(super) fn code_body(
     ix: usize,
     underlay: AnyElement,
     over: AnyElement,
     lines: Vec<AnyElement>,
     typography: &Typography,
-    wrap: bool,
+    scroll: Option<&gpui::ScrollHandle>,
 ) -> AnyElement {
     let column = div()
         .flex()
@@ -336,26 +381,30 @@ pub(super) fn code_body(
         .text_size(px(typography.code.size()))
         .line_height(px(typography.code.line_height()))
         .child(underlay);
-    if wrap {
+    let Some(scroll) = scroll else {
         // The column is the block's width here rather than its widest line's,
         // which is what gives the text something to wrap against.
-        body.child(column.w_full()).child(over).into_any_element()
-    } else {
-        ui::scroll::Viewport::new(
-            format!("md-code-scroll-{ix}"),
-            body.flex()
-                .flex_row()
-                .whitespace_nowrap()
-                // The padding belongs to the lines, not to the scroller: a scroll
-                // container's trailing padding is not part of what it will scroll
-                // to, so the last characters of a long line sit behind the right
-                // edge with nowhere left to go. As a row's only item this column is
-                // sized by its widest line, and the padding rides along inside that
-                // width.
-                .child(column.items_start())
-                .child(over),
-            gpui::Axis::Horizontal,
-        )
-        .into_any_element()
-    }
+        return body.child(column.w_full()).child(over).into_any_element();
+    };
+    ui::scroll::Viewport::new(
+        format!("md-code-scroll-{ix}"),
+        body.flex()
+            .flex_row()
+            .whitespace_nowrap()
+            // The padding belongs to the lines, not to the scroller: a scroll
+            // container's trailing padding is not part of what it will scroll
+            // to, so the last characters of a long line sit behind the right
+            // edge with nowhere left to go. As a row's only item this column is
+            // sized by its widest line, and the padding rides along inside that
+            // width.
+            .child(column.items_start())
+            .child(over),
+        gpui::Axis::Horizontal,
+    )
+    .track_scroll(scroll)
+    .into_any_element()
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/highlights.rs"]
+mod tests;

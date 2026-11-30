@@ -20,26 +20,26 @@ use theme::{
     appearance::AppearanceMode,
 };
 use ui::{
-    combobox::{self, Combobox},
-    context_menu::{ContextMenu, Place},
+    combobox::Combobox,
+    context_menu::{ContextMenu, Place, SecondaryPress as _},
     control_bar::{self, Shape as ControlBarShape},
-    date::{self, Calendar, Date},
+    date::{Calendar, Date},
     floating::{self, Floating},
     focus,
     hover_card::HoverCard,
     icons::{self, Icon},
-    input::{self, Shape, TextField},
+    input::{Shape, TextField},
     keys, list, loaders,
     menu::Item,
-    menubar::{self, Menu, Menubar, MenubarEvent},
+    menubar::{Menu, Menubar, MenubarEvent},
     multi_select::{self, MultiSelect, MultiSelectEvent},
     pagination,
-    palette::{self, CommandPalette, PaletteEvent},
+    palette::{CommandPalette, PaletteEvent},
     pending::PendingKeys,
     popover,
     scroll::{self, Axes, ScrollbarState, TransientState},
     stats::{self, Stats},
-    surface::Surfaced as _,
+    surface,
     table::{self, Column, Sort, Width},
     tabs, titlebar,
     tooltip::Tooltip,
@@ -93,17 +93,8 @@ pub fn init(cx: &mut App) {
     );
     cx.set_mark_paint(pages::editor::ribbon::paint);
     cx.set_image_store(store::of());
-    input::init(cx);
     editor::init(cx);
     canvas::init(cx);
-    palette::init(cx);
-    combobox::init(cx);
-    multi_select::init(cx);
-    ui::menu::init(cx);
-    date::init(cx);
-    focus::init(cx);
-    menubar::init(cx);
-    tree::init(cx);
     // A page is an app: the composer and the browser bind their own keys.
     pages::agent::activity::init(cx);
     pages::agent::browser::init(cx);
@@ -292,7 +283,7 @@ impl Gallery {
         .detach();
         // The bar reports a place in the menus it was given; the host is what
         // turns that back into a name, and what decides it means anything.
-        let menubar = cx.new(|cx| Menubar::new(demo_menus(), cx));
+        let menubar = cx.new(|cx| Menubar::new(demo_menus(cx), cx));
         cx.subscribe(&menubar, |view, bar, event, cx| {
             let MenubarEvent::Selected { menu, path } = event;
             if let Some(Item::Action { label, .. }) = bar.read(cx).menus()[*menu].at(path) {

@@ -4,8 +4,8 @@
 
 use bezel::{
     gpui::{
-        App, AppContext as _, Bounds, Context, FocusHandle, Menu, MenuItem, Window, WindowBounds,
-        WindowOptions, actions, div, prelude::*, px, size,
+        App, AppContext as _, Bounds, Context, FocusHandle, Menu, MenuItem, Role, SharedString,
+        Toggled, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
     },
     theme::{self, Appearance, TextStyle, Theme, Typeset, appearance::AppearanceMode},
     ui::{
@@ -19,12 +19,10 @@ actions!(hello, [Quit]);
 
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
-        if let Err(err) = ui::register_fonts(cx) {
+        // Fonts, the appearance, and every component's keys.
+        if let Err(err) = ui::init(AppearanceMode::System, cx) {
             eprintln!("FONT REGISTRATION FAILED: {err:?}");
         }
-        theme::appearance::init(theme::appearance::AppearanceMode::System, cx);
-        // Tab order and `enter`/`space` activation for focused controls.
-        focus::init(cx);
         // Without a menu item `cmd-q` does nothing — a gpui app gets no
         // menu for free, the standard ones come from a nib and there is
         // no nib here.
@@ -33,16 +31,18 @@ fn main() {
             Menu::new("hello").items([MenuItem::action("Quit", Quit)]),
         ]);
         let bounds = Bounds::centered(None, size(px(520.0), px(360.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            |window, cx| {
-                theme::appearance::observe_window(window, cx).detach();
-                cx.new(Hello::new)
-            },
-        )
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Theme::of(cx).window_options()
+        };
+        cx.open_window(options, |window, cx| {
+            theme::appearance::observe_window(window, cx).detach();
+            // For a test driving hello in a simulator: see `ui::automation::report`.
+            if std::env::var_os("BEZEL_AUTOMATION").is_some() {
+                ui::automation::report(window, cx);
+            }
+            cx.new(Hello::new)
+        })
         .unwrap();
         cx.activate(true);
     });
@@ -96,16 +96,26 @@ impl Render for Hello {
                             cx.notify();
                         })),
                 )
-                .child(
+                .child({
+                    let clicks = SharedString::from(format!("clicked {} times", self.clicks));
                     div()
+                        .id("clicks")
+                        .role(Role::Status)
+                        .aria_label(clicks.clone())
                         .text_style(TextStyle::Body)
                         .text_color(theme.text_muted)
-                        .child(format!("clicked {} times", self.clicks)),
-                )
+                        .child(clicks)
+                })
                 .child(focus::pressable(
                     theme,
                     &self.toggle,
-                    theme.toggle(dark).id("theme").cursor_pointer(),
+                    theme
+                        .toggle(dark)
+                        .id("theme")
+                        .role(Role::Switch)
+                        .aria_label("Dark appearance")
+                        .aria_toggled(if dark { Toggled::True } else { Toggled::False })
+                        .cursor_pointer(),
                     true,
                     cx.listener(move |_, _, _, cx| flip(cx)),
                 )),
