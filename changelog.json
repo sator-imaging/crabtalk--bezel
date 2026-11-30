@@ -1,5 +1,207 @@
 [
   {
+    "version": "0.2.35",
+    "date": "2026-11-30",
+    "summary": "A fence scrolls sideways under a selection held past its side, a tab's close button sits at the platform's edge, and a bookmark's cover keeps its image's shape.",
+    "new": [
+      "`Label::with_close` takes a tab's `×`, built by `tabs::close` with the tab's own `key`, and pins it to the tab's leading edge on macOS and iOS and its trailing edge elsewhere, with the same room kept at the other edge so the label stays centred.",
+      "`BlockLayouts::scroll_fence` scrolls the fence a pointer is level with and past the side of, at a rate set by how far past it is."
+    ],
+    "changed": [
+      "A selection dragged past a fence's left or right side scrolls the fence toward the pointer and goes on over what scrolls in, in `render::selectable` and in the editor, until the fence reaches its end or the drag lets go.",
+      "A tab's `×` goes in through `Label::with_close` rather than as a child of `tabs::tab`."
+    ],
+    "fixed": [
+      "A bookmark's cover is the card's width at its image's own ratio, cropped about its centre past its tallest, rather than a fixed height; the Open Graph 1200×630 shape holds its place until the image is in. The mark that stands in for a missing cover is centred."
+    ]
+  },
+  {
+    "version": "0.2.34",
+    "date": "2026-11-29",
+    "summary": "Whiteboard building blocks for the canvas: tools a host arms to put notes, shapes, frames and arrows down at the next press, and outlines and end marks read and set on the selection.",
+    "new": [
+      "`CanvasEditor::arm` and `CanvasEditor::armed`, with `tool::Place`: a host arms a `tool::Placement`, a node like a given one or an edge, and the next left press puts it down. A click puts a node at its own size centred on the press and a drag spans the box dragged out; a group goes beneath everything and takes in the nodes it holds whole, in one undo step; an edge is dragged from one node and let go on another. `Armed::sticky` stays armed after a placement, Escape disarms, and the pointer is a crosshair while a tool is armed.",
+      "`CanvasEditor::put_down` adds a node with its top-left corner at a point; a group goes beneath everything holding the nodes it encloses.",
+      "`CanvasEditor::selection_shape` and `CanvasEditor::set_selection_shape` read and set the selected nodes' outline.",
+      "`Edge::ends`: the marks an edge is drawn with at its start and its end, defaults applied.",
+      "`Node::side_facing`: the side of a node's box that faces a point.",
+      "`keys::idle()`: the key context a host binds in to reach a focused canvas while nothing on it is being typed in."
+    ],
+    "changed": [
+      "`tool::defaults` offers a press to `Place` right after Space-pan; with nothing armed it takes none."
+    ]
+  },
+  {
+    "version": "0.2.33",
+    "date": "2026-11-29",
+    "summary": "bezel on iOS: native glass, iOS-measured defaults, touch, compact layouts and the safe area; pages save as PDF; and a simulator suite that drives it all with real touches.",
+    "new": [
+      "iOS is a supported platform. `tools/ios/run.sh <package>` builds any app in `apps/` for the simulator or a device, bundles it and launches it.",
+      "`context_menu::SecondaryPress::on_secondary_press` opens a menu on a right press with a pointer and on a long press on touch. The text field, markdown images, the canvas, the editor and the gallery open their menus through it.",
+      "`ui::split::Split::compact` and `Split::on_back`: in a compact window a side-by-side split shows one pane at a time, and hears iOS's back swipe while the second shows.",
+      "`ui::window::safe_area` keeps its child clear of the status bar, the home indicator and the keyboard, with a background that reaches the window's edges.",
+      "`theme::HOVERS`: whether the platform's primary input hovers; off on iOS.",
+      "`WebView::pdf` saves a page's whole length as a one-page PDF at its viewport width, with text kept as text, on macOS and Windows; parked and 1px-presented pages included.",
+      "`ui::automation`: each control's `bounds`, and `automation::report`, which prints a window's state as JSON when it changes for a test driving the app from outside.",
+      "`apps/phone` and its simulator suite drive the iOS behaviours with real touches through idb."
+    ],
+    "changed": [
+      "`theme::LENSED` is on for iOS, so `Brand::default().glass` is on there and surfaces use UIKit's native glass.",
+      "On iOS the type ladder, control heights and `Theme::CONTENT_MARGIN` are iOS's own, measured on iOS 26.5; macOS's values are unchanged.",
+      "A pinned appearance goes through gpui's `set_window_appearance` on every platform, so it reaches UIKit on iOS.",
+      "A tab's `Close::OnHover` shows its `×` always where the platform's input does not hover.",
+      "Menu rows carry the `MenuItem` role and their label, and the menu list `Menu`.",
+      "bezel depends on bezel-gpui 0.3.34. An app's own `gpui`, `gpui_platform` and `gpui_web` dependencies move to 0.3.34 with it."
+    ],
+    "fixed": [
+      "An app using the system monospace face crashed on iOS, which was given Linux's DejaVu Sans Mono; iOS takes macOS's system mono."
+    ]
+  },
+  {
+    "version": "0.2.32",
+    "date": "2026-11-28",
+    "summary": "Tests and agents read a window's controls and glass by name, an app boots in one call, and the docs ship in the crate.",
+    "new": [
+      "`ui::automation` reads a window's controls from its accessibility tree: `Snapshot::of(window)` lists each one's role, name, value, selected or toggled state and actions, and `automation::act` performs an action on the control with a given name. `Snapshot::problems` lists the controls a test or an agent cannot rely on. `window.request_a11y_tree(true)` turns the tree on without assistive technology.",
+      "`tabs::tab`, `tabs::bar` and `TextField` carry accessibility roles, names and state. `TextField::with_label` names a field, and an accessibility `SetValue` replaces its content.",
+      "`surface::Backdrop::painted(window)` lists every glass the last frame painted, native or the renderer's, with its element id, box and clip.",
+      "`ui::init` registers the bundled fonts, sets the appearance and binds every component's keys in one call; `ui::init_components` binds the keys alone. `Theme::window_options` sets a window's background and blur from the theme.",
+      "The docs pages ship inside the `bezel` crate under `docs/`, at the crate's version."
+    ],
+    "changed": [
+      "A window without native materials on macOS, such as a headless run, draws the renderer's glass and its shadow where glass is on, as other platforms do.",
+      "bezel depends on bezel-gpui 0.3.32. An app's own `gpui`, `gpui_platform` and `gpui_web` dependencies move to 0.3.32 with it."
+    ],
+    "fixed": [
+      "A selected `surface::Control` without an id paints its own fill. It used to share one native material id with every other such control, which dropped the whole frame."
+    ]
+  },
+  {
+    "version": "0.2.31",
+    "date": "2026-11-27",
+    "summary": "Canvases open at a fitted or saved camera, and web pages magnify on macOS.",
+    "new": [
+      "`CanvasEditor::open_with` frames a canvas the first time its view knows its size, either fitted with `Opening::Fit` or at a saved `Camera`. `CanvasEditor::camera` reads where the view looks, for a host to save.",
+      "`WebView::set_magnification` and `WebView::magnification` magnify a page's drawing without laying it out again. `WebView::with_pinch_zoom` lets a pinch magnify it, and `WebViewEvent::Magnified` reports the change. macOS only; elsewhere nothing changes."
+    ],
+    "changed": [
+      "A canvas draws no nodes or edges until its view knows its size, so it never shows a frame at the starting zoom before it is framed.",
+      "The canvas view paints no background of its own; the host's shows through.",
+      "Breaking: `Theme::canvas_bg` is removed. A theme file that sets `canvas_bg` reports it as an unknown token.",
+      "Breaking: `WebViewEvent` gains the `Magnified` variant."
+    ]
+  },
+  {
+    "version": "0.2.30",
+    "date": "2026-11-21",
+    "summary": "Opt-in table cell wrapping, clearer tab selection, and faster canvas and Markdown rendering.",
+    "new": [
+      "`ui::table::row_with_wrapping` lets hosts choose which columns wrap their cell text."
+    ],
+    "changed": [
+      "Markdown code rendering indexes highlight spans by byte range, reducing work when drawing highlighted text.",
+      "Canvas bulk edits and selection lookups use indexes, and retained cards reuse their existing state when their content stays the same.",
+      "The workspace lockfile resolves bezel-gpui 0.3.30."
+    ],
+    "fixed": [
+      "Selected tabs stay visible on light window chrome, including while being reordered.",
+      "The Mermaid drawing cache keeps up to 64 completed diagrams and evicts the least recently used entry when full."
+    ]
+  },
+  {
+    "version": "0.2.29",
+    "date": "2026-11-17",
+    "summary": "Native selection shadows respect ancestor clipping.",
+    "fixed": [
+      "Native selection surfaces retain their shadows while respecting ancestor clips; selection content stays clipped to the control bounds."
+    ]
+  },
+  {
+    "version": "0.2.28",
+    "date": "2026-11-17",
+    "summary": "Glass selection foreground and fitted tab tracks.",
+    "new": [
+      "`ui::surface::Control::material` lets hosts enable native glass selection on controls."
+    ],
+    "changed": [
+      "Bare tab tracks fit their tabs without extra padding or reserved border space."
+    ],
+    "fixed": [
+      "Selection foreground paints outside the native highlight scope, preserving content wider than the highlight."
+    ]
+  },
+  {
+    "version": "0.2.27",
+    "date": "2026-11-16",
+    "summary": "Native macOS materials, live composited browser pages on macOS and Windows, and host-aware keyboard shortcuts.",
+    "new": [
+      "Glass surfaces use native Liquid Glass on macOS 26 and native popover materials on earlier macOS versions.",
+      "Live WebKit pages on macOS follow GPUI scene clipping and stacking. Windows uses WebView2 composition and Windows Graphics Capture for live pages.",
+      "`WebView::set_presentation` sets a fixed layout viewport and controls whether the page receives input. `WebView::snapshot` captures page pixels for export.",
+      "`Kind::with_export` lets canvas node kinds prepare content asynchronously for image export, including browser snapshots."
+    ],
+    "changed": [
+      "Built on the published bezel-gpui 0.3.25 packages.",
+      "Linux browser support is disabled and no longer requires WPE.",
+      "Breaking: build material surfaces with a stable element ID and a content callback through `ui::surface::of` in place of `Surfaced::surface`.",
+      "Breaking: shortcut formatting, menu shortcut helpers, edit_items, and editor and canvas bindings now take an app context.",
+      "Custom elements, chart paths and scroll events use the updated GPUI APIs."
+    ],
+    "fixed": [
+      "Keyboard shortcut labels and editor, canvas and browser edit bindings follow the host operating system, including in web apps."
+    ]
+  },
+  {
+    "version": "0.2.26",
+    "date": "2026-11-12",
+    "summary": "Faster canvas rendering, reliable node controls, and more flexible link editing.",
+    "new": [
+      "`Kind::retained` opts fixed-size node bodies into caching across camera movement."
+    ],
+    "changed": [
+      "Built on the published bezel-gpui 0.3.23 packages.",
+      "Canvas rendering retains geometry, gesture previews and edge paths across updates, and culls connection labels using measured bounds.",
+      "Breaking: `Kind` gains `retained` and `controls`. `snap::settle` takes visible bounds.",
+      "Breaking: the canvas drag surface intercepts node-body mouse events. Put interactive elements in `Kind::controls`, above the drag surface."
+    ],
+    "fixed": [
+      "Node controls receive pointer interactions above the drag surface.",
+      "Layout measurement changes invalidate the canvas view.",
+      "The platform modifier toggles alignment guides during gestures; guide candidates are limited to visible nodes.",
+      "Link editing preserves relative URLs, local paths and non-HTTP schemes."
+    ]
+  },
+  {
+    "version": "0.2.25",
+    "date": "2026-11-10",
+    "summary": "Shared canvas documents, richer editing and image export, consistent card presentation, and compact menus.",
+    "new": [
+      "`canvas::Document` shares canvas content and undo history across views and supports reloading from storage.",
+      "Canvas editing adds grouping, alignment and distribution, clipboard commands, read-only mode, and host events for context menus, file drops and connection requests.",
+      "`CanvasView::export_image` renders the full canvas or current viewport at a chosen scale.",
+      "Canvas nodes and connection labels support authored text sizes; text nodes support plain labels or document cards.",
+      "Canvas fields select text, document, name, URL or external editors through `Field::with_control`; `Kind::open_in_host` delegates opening to the host.",
+      "Themes expose dedicated canvas background and grid colors.",
+      "`ui::tiled_image::TiledImage` repeats images at their intrinsic size; canvas groups support tiled backgrounds.",
+      "`ui::menu::MenuHeight` configures the menu height limit, defaulting to 12 rows. `markdown::render::Bookmark` supports bounded preview cards."
+    ],
+    "changed": [
+      "Built on the published bezel-gpui 0.3.22 packages, including offscreen image rendering.",
+      "`bezel-canvas` exposes its JSON Canvas model without GPUI when default features are disabled.",
+      "Breaking: canvas `Look::zoom` moves to `Look::card.zoom`; the shared `Card` also carries resolved bounds, typography, sizing and measurement. `Style::far_zoom` and `Overlays::placeholder` are removed.",
+      "Breaking: canvas `Node` gains `font_size` and `text_mode`; `Edge` gains `font_size`. Markdown `Editing` gains `text_color`.",
+      "Breaking: `kind::Open` becomes an enum, and the callback type moves to `OpenHandler`. `Field` gains `control`, `CanvasEvent` gains `OpenRequested` and `EditRequested`, and `Theme` gains `canvas_bg` and `canvas_grid`.",
+      "Canvas content scales with zoom without switching to summaries or hiding connection labels. Fixed cards share header and scrolling layout."
+    ],
+    "fixed": [
+      "Canvas dragging follows the pointer smoothly before snapping; resize cursors stay stable, and connections no longer drive node growth.",
+      "Plain-label colors apply in both display and edit modes, and authored text sizes remain consistent while editing.",
+      "Bounded bookmark previews keep their title and footer inside the card, with the image using the remaining space.",
+      "Menus use a compact height cap, flip around their anchor when needed, and scroll within the available space.",
+      "Table cell content fills the available width."
+    ]
+  },
+  {
     "version": "0.2.24",
     "date": "2026-11-02",
     "summary": "Resizable split panes, secondary buttons, monospace fields, and responsive menu reopening.",

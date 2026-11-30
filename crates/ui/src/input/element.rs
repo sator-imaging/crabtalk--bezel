@@ -1,7 +1,7 @@
 //! Shaping and painting: runs, rows, selection and caret.
 
 use super::*;
-use crate::AppExt as _;
+use crate::{AppExt as _, context_menu::SecondaryPress as _};
 
 /// What gets painted, and whether it is the placeholder — which is the only
 /// reason the colour differs.
@@ -249,7 +249,25 @@ impl Render for TextField {
         if let Some(extra) = self.key_context.clone() {
             key_context.add(extra);
         }
+        let field = cx.entity().downgrade();
         div()
+            .id(&self.focus_handle)
+            .role(if self.shape.is_multiline() {
+                gpui::Role::MultilineTextInput
+            } else {
+                gpui::Role::TextInput
+            })
+            .when_some(self.label.clone(), |el, label| el.aria_label(label))
+            .aria_value(self.content.clone())
+            .aria_placeholder(self.placeholder.clone())
+            .on_a11y_action(gpui::AccessibleAction::SetValue, move |data, _, cx| {
+                if let Some(gpui::accesskit::ActionData::Value(value)) = data {
+                    let value = SharedString::from(value.to_string());
+                    field
+                        .update(cx, |field, cx| field.set_content(value, cx))
+                        .ok();
+                }
+            })
             .key_context(key_context)
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
@@ -284,10 +302,10 @@ impl Render for TextField {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+            .on_secondary_press(cx.listener(Self::on_secondary_press))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .w_full()
             .when(self.shape == Shape::Fill, |field| field.h_full())
             .when(self.frame, |field| {
@@ -309,7 +327,7 @@ impl Render for TextField {
             .text_size(px(self.metrics.size()))
             .font_weight(self.metrics.weight)
             .line_height(px(self.metrics.line_height()))
-            .text_color(theme.text)
+            .text_color(self.text_color.unwrap_or(theme.text))
             .child(TextFieldElement { field: cx.entity() })
             .children(self.edit_menu(_window, cx))
     }
@@ -348,14 +366,6 @@ struct Covered {
     /// The top left of its slot.
     at: Point<Pixels>,
     color: gpui::Hsla,
-}
-
-impl IntoElement for TextFieldElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for TextFieldElement {
