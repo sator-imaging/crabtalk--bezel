@@ -2,32 +2,17 @@
 //! animation, outside-click dismissal, and pure keyboard-navigation + search
 //! reducers shared by every picker and menu (feature-inventory §1.12 popovers).
 //!
-//! gpui pattern (examples/popover.rs at the pinned rev): the trigger element
-//! conditionally children a `deferred(anchored().child(content))` — deferred
-//! paints on a floating layer above everything, anchored positions it relative
-//! to the trigger (or an explicit point for context menus).
+//! The trigger element conditionally children a
+//! `deferred(anchored().child(content))`: deferred paints on a floating layer
+//! above everything, anchored positions it relative to the trigger (or an
+//! explicit point for context menus).
 //!
 //! Pure logic (wrap-around list navigation, ranked substring filtering, key
 //! classification) lives in free functions with unit tests; the elements only
 //! feed them measurements/events.
 
-mod anchor;
-mod modal;
-mod nav;
-mod parts;
-pub mod submenu;
-
-pub use anchor::*;
-pub use modal::*;
-pub use nav::*;
-pub use parts::*;
-pub use submenu::Chain;
-
 use crate::{icons, stack};
-use gpui::{
-    Anchor, AnyElement, ElementId, IntoElement, Pixels, Point, SharedString, div, prelude::*, px,
-};
-use icons::Icon;
+use gpui::{AnyElement, ElementId, IntoElement, Pixels, SharedString, div, prelude::*, px};
 use motion::{self as motion, AnimationExt as _, Fade, PULSE, Painter};
 use theme::{TextStyle, Theme, Typeset, ink};
 
@@ -37,6 +22,19 @@ const MODAL_LAYER: usize = 2;
 /// The deferred priority a menu and its submenus paint at: over a modal, so a
 /// menu opened inside one shows.
 const MENU_LAYER: usize = 3;
+
+mod anchor;
+mod modal;
+mod nav;
+mod parts;
+pub mod placement;
+pub mod submenu;
+
+pub use anchor::*;
+pub use modal::*;
+pub use nav::*;
+pub use parts::*;
+pub use submenu::Chain;
 
 // ---------------------------------------------------------------------------
 // Loadable — async slot state shared by pickers/settings pages

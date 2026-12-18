@@ -12,7 +12,7 @@
 A gpui component library, SwiftUI-lean: style flows through the environment,
 never through parameters.
 
-https://github.com/user-attachments/assets/34861f29-004f-47f0-89e6-42cc8772749f
+https://github.com/user-attachments/assets/56822cb6-3315-4f1b-8aa4-915237d97f9a
 
 ```rust
 use bezel::ui::widgets::{ButtonStyle, Buttons};
@@ -29,7 +29,7 @@ explore it to see the library in use beyond the component gallery.
 
 ```toml
 [dependencies]
-bezel = "0.2"
+bezel = "0.3"
 ```
 
 An app also names the two crates the facade cannot cover — `gpui` because
@@ -39,8 +39,8 @@ published under `bezel-gpui*`; the `package` key keeps the `gpui::` paths the
 macros and gpui's own docs expect:
 
 ```toml
-gpui = { package = "bezel-gpui", version = "0.3" }
-gpui_platform = { package = "bezel-gpui-platform", version = "0.3", features = ["font-kit"] }
+gpui = { package = "bezel-gpui", version = "0.4" }
+gpui_platform = { package = "bezel-gpui-platform", version = "0.4", features = ["font-kit"] }
 ```
 
 Building on Windows needs the MSVC toolchain, and on Linux the fontconfig and
@@ -55,7 +55,7 @@ hue for the greys, one for the accent, one base radius:
 use bezel::theme::AppExt as _;
 use bezel::theme::{Brand, Tint};
 
-// before appearance::init
+// before ui::init
 cx.set_brand(Brand {
         tint: Tint::new(257.417, 0.046),
         accent: Tint::new(276.935, 0.182),
@@ -95,15 +95,15 @@ use bezel::ui;
 fn main() {
     gpui_platform::application()
         .run(|cx: &mut App| {
-            if let Err(err) = ui::register_fonts(cx) {
+            // Fonts, the appearance, and every component's keys.
+            if let Err(err) = ui::init(theme::appearance::AppearanceMode::System, cx) {
                 eprintln!("FONT REGISTRATION FAILED: {err:?}");
             }
-            theme::appearance::init(theme::appearance::AppearanceMode::System, cx);
             let bounds = Bounds::centered(None, size(px(520.0), px(360.0)), cx);
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
+                    ..Theme::of(cx).window_options()
                 },
                 |window, cx| {
                     theme::appearance::observe_window(window, cx).detach();
@@ -120,10 +120,26 @@ fn main() {
 `Theme::of(cx)` and builds elements through the `widgets` traits. Run
 `cargo run -p hello` and read `apps/hello/src/main.rs` for the rest.
 
+On iOS, `tools/ios/run.sh hello --launch` builds the same app for the
+simulator (`rustup target add aarch64-apple-ios-sim` first), bundles it, and
+launches it in a simulator without opening Simulator.app. `--device` builds
+for a phone, signed with `$IOS_SIGN_IDENTITY`. Any app in `apps/` builds the
+same way.
+
+`apps/phone` puts bezel's iOS behaviours on one screen, and its simulator suite
+drives them with real touches through [idb](https://fbidb.io)
+(`idb_companion` and `fb-idb`):
+
+```sh
+cargo test -p phone --test simulator -- --ignored --test-threads 1
+```
+
 ## Agents
 
-Every doc page is served as markdown — append `.md` to any docs URL, or take the
-whole corpus from [llms.txt](https://bezel.gallery/llms.txt) and
+The doc pages ship in the `bezel` crate under `docs/`, at the version a project
+builds against. Online, every page is served as markdown — append `.md` to any
+docs URL, or take the whole corpus from
+[llms.txt](https://bezel.gallery/llms.txt) and
 [llms-full.txt](https://bezel.gallery/llms-full.txt).
 
 [`skills/`](skills) holds two agent skills, plain `SKILL.md` files any agent that

@@ -12,15 +12,13 @@
 //! all real. Column *values* here are therefore arbitrary; their relationships
 //! are not, and the relationships are what broke.
 
-use editor::AppExt as _;
-use std::sync::Mutex;
-
-use editor::{Editor, ImageStore, Source};
+use editor::{AppExt as _, Editor, ImageStore, Source};
 use gpui::{
     App, ClipboardEntry, ClipboardItem, ClipboardString, Context, Entity, EntityId, ExternalPaths,
     Focusable, Render, ScrollHandle, TestAppContext, VisualTestContext, Window, WindowHandle,
     point, prelude::*, px, size,
 };
+use std::sync::Mutex;
 
 const SOURCE: &str = "# Title\n\nA paragraph long enough that it has to wrap more than once inside the pane it is painted into, which is what makes it worth testing.\n\n- first\n- second\n\n> a quote";
 
@@ -598,6 +596,40 @@ fn a_selection_held_past_the_bottom_scrolls_and_extends(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn a_selection_held_past_a_fences_side_scrolls_it_and_extends(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        markdown::AppExt::set_markdown_layout(cx, markdown::Layout { wrap_code: false })
+    });
+    let line = "let sum = first + second + third + fourth + fifth + sixth + seventh + eighth;";
+    let (editor, mut cx) = open_scrolling_with(&format!("```rust\n{line}\n```"), cx);
+    let start = cx.update(|_, cx| {
+        let (at, height) = editor
+            .read(cx)
+            .layouts()
+            .position(
+                markdown::Cursor::new(0, markdown::Part::Code, 0),
+                markdown::Affinity::Downstream,
+            )
+            .unwrap();
+        at + point(px(1.0), height / 2.0)
+    });
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
+    let past = point(px(400.0), start.y);
+    cx.simulate_mouse_move(past, gpui::MouseButton::Left, gpui::Modifiers::default());
+    // The pointer holds still; only the timer moves anything now.
+    let reached = head(&editor, &mut cx).offset;
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.simulate_mouse_up(past, gpui::MouseButton::Left, gpui::Modifiers::default());
+
+    assert!(
+        head(&editor, &mut cx).offset > reached,
+        "the selection grew past offset {reached}"
+    );
+}
+
+#[gpui::test]
 fn vertical_motion_keeps_its_row_while_scrolling(cx: &mut TestAppContext) {
     let source = "word ".repeat(100);
     let (editor, mut cx) = open_scrolling_with(&source, cx);
@@ -612,11 +644,12 @@ fn vertical_motion_keeps_its_row_while_scrolling(cx: &mut TestAppContext) {
             .0
             .y
     });
-    cx.simulate_event(gpui::ScrollWheelEvent {
+    cx.simulate_event(gpui::ScrollEvent {
         position: point(px(100.0), px(35.0)),
         delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-35.0))),
         modifiers: Default::default(),
         touch_phase: gpui::TouchPhase::Moved,
+        source: Default::default(),
     });
     cx.run_until_parked();
     let after_y = cx.update(|_, cx| {
@@ -2160,4 +2193,26 @@ fn a_shift_click_on_a_link_leaves_the_selection(cx: &mut TestAppContext) {
     assert_eq!(after, before);
     assert!(after.is_collapsed());
     assert_eq!(cx.cx.opened_url().as_deref(), Some("https://example.com"));
+}
+
+#[gpui::test]
+fn disabling_block_handles_removes_the_text_gutter(cx: &mut TestAppContext) {
+    for handle in [true, false] {
+        let (editor, mut visual) = open_built(
+            "Plain paragraph",
+            |editor| {
+                editor
+                    .with_chrome(editor::Chrome {
+                        handle,
+                        ..Default::default()
+                    })
+                    .with_text_size(16.)
+            },
+            cx,
+        );
+        let (origin, _) = caret(&editor, &mut visual);
+        let inset = visual.update(|_, cx| cx.editor_layout().text_inset);
+        assert_eq!(origin.x, px(if handle { inset } else { 0. }));
+        assert_eq!(origin.y, px(0.));
+    }
 }

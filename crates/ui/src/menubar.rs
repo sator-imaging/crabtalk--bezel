@@ -23,10 +23,10 @@
 //! ui::menubar::init(cx);   // once, at startup
 //! let bar = cx.new(|cx| Menubar::new(vec![
 //!     Menu::new("File", vec![
-//!         Item::action("New Window").with_shortcut(&NewWindow, window),
+//!         Item::action("New Window").with_shortcut(&NewWindow, window, cx),
 //!         Item::submenu("Open Recent", vec![Item::action("bezel.md")]),
 //!         Item::Separator,
-//!         Item::action("Close").with_keystroke(keys::printed("secondary-w")).disabled(true),
+//!         Item::action("Close").with_keystroke(keys::printed("secondary-w", cx)).disabled(true),
 //!     ]),
 //! ], cx));
 //! cx.subscribe(&bar, |_, bar, event, cx| match event {
@@ -374,7 +374,7 @@ impl Render for Menubar {
                 let card = down.then(|| self.card(menu, &theme, window, cx));
                 div()
                     .relative()
-                    .id(SharedString::from(format!("menubar-title-{menu}")))
+                    .id(("menubar-title", menu))
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(move |bar, _, _, _| {

@@ -7,14 +7,13 @@
 //! `theme.toggle(..)`, `theme.slider(..)`, `theme.toggle_group()`,
 //! `theme.segmented(..)`, `theme.picture_picker(..)`.
 
-use crate::stack;
-use std::rc::Rc;
-
+use crate::{stack, surface::Control};
 use gpui::{
     AnyElement, App, Axis, BoxShadow, Div, DragMoveEvent, ElementId, SharedString, Stateful,
     Window, div, point, prelude::*, px,
 };
 use icons::Icon;
+use std::rc::Rc;
 use theme::{TextStyle, Theme, ThemeExt, Typeset};
 
 /// The drag payload of a [`Controls::slider`], carrying the id of the slider
@@ -251,15 +250,12 @@ pub trait Controls: ThemeExt {
     }
 
     /// The face of a select: current value plus a chevron, shaped and toned like
-    /// [`crate::input::TextField`] so a form of fields and selects reads as one
-    /// system. One look, open or shut — the menu hanging under it is what says
-    /// which it is.
+    /// [`crate::input::TextField`]. One look, open or shut.
     ///
-    /// There is no `Select` component, deliberately — a select IS this trigger
-    /// plus [`crate::popover::anchored_menu_below`] over
-    /// [`crate::popover::menu_row`]s, and the caller already owns the open
-    /// state and the selection. Wrapping that in a struct would buy an
-    /// abstraction and cost the caller its control over both.
+    /// There is no `Select` component: a select is this trigger plus
+    /// [`crate::popover::anchored_menu_below`] over
+    /// [`crate::popover::menu_row`]s, with the open state and the selection
+    /// the caller's.
     fn select_trigger(&self, label: impl Into<SharedString>) -> Div {
         self.select_trigger_with(None::<Div>, label)
     }
@@ -314,7 +310,7 @@ pub trait Controls: ThemeExt {
     /// An unselected segment carries its own `hover`, and gpui panics on a
     /// second: chain a `group_hover`, never `.hover(..)`. The same holds for
     /// [`Self::toggle_group_icon`].
-    fn toggle_group_item(&self, label: impl Into<SharedString>, selected: bool) -> Div {
+    fn toggle_group_item(&self, label: impl Into<SharedString>, selected: bool) -> Control {
         segment(self.theme(), selected)
             .px(px(10.0))
             .py(px(4.0))
@@ -353,7 +349,7 @@ pub trait Controls: ThemeExt {
     ///
     /// The tooltip is the caller's, and a glyph nobody recognises says nothing
     /// without one.
-    fn toggle_group_icon(&self, icon: impl Into<Icon>, selected: bool) -> Div {
+    fn toggle_group_icon(&self, icon: impl Into<Icon>, selected: bool) -> Control {
         let theme = self.theme();
         // Built here rather than taken, the way `control_bar::bar_button` does
         // it: gpui reads an svg's colour off that element's own style, so a
@@ -467,7 +463,7 @@ fn well(ring: gpui::Hsla, color: gpui::Hsla) -> Div {
 ///
 /// An unselected segment takes its own `hover`, and gpui panics on a second
 /// one — reach for a `group_hover` rather than chaining `.hover(..)` on.
-fn segment(theme: &Theme, selected: bool) -> Div {
+fn segment(theme: &Theme, selected: bool) -> Control {
     let wash = theme.element_hover;
     let item = div()
         .rounded(px(on_track_radius()))
@@ -475,14 +471,15 @@ fn segment(theme: &Theme, selected: bool) -> Div {
         .border_color(crate::widgets::RING_SLOT)
         .text_style(TextStyle::Callout)
         .cursor_pointer();
-    if selected {
+    let item = if selected {
         item.bg(theme.element_active)
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(theme.text)
     } else {
         item.text_color(theme.text_muted)
             .hover(move |el| el.bg(wash))
-    }
+    };
+    Control::new(item, selected)
 }
 
 impl Controls for Theme {}

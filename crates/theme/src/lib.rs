@@ -46,15 +46,15 @@ mod platform;
 mod selection;
 mod theme;
 
-pub use brand::{BASE_COLORS, Brand, Ink, TextInk, Tint, Vibrancy};
+pub use brand::{BASE_COLORS, Brand, Ink, SelectionMaterial, TextInk, Tint, Vibrancy};
 
-pub use platform::{LENSED, behind_window_blending};
+pub use platform::{HOVERS, LENSED, behind_window_blending};
 
 pub use selection::Selection;
 
 pub use color::{
     LEGIBLE, contrast_ratio, flatten, grey, hsl_to_rgb, ink_over, kept, legible, legible_on,
-    lightness, mix, mix_oklab, neutral, oklch, oklch_to_srgb, over, relative_luminance, rgb_to_hsl,
+    lightness, mix_oklab, neutral, oklch, oklch_to_srgb, over, relative_luminance, rgb_to_hsl,
     stack, tint,
 };
 pub use paint::{

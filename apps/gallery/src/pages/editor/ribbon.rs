@@ -36,10 +36,10 @@ use gpui::{
 use markdown::Mark;
 use motion::{Fade, Painter};
 use theme::{TextStyle, Theme, Typeset};
-use ui::scroll::{self, Axes};
 use ui::{
     popover::{self, Popup},
-    tooltip::Tooltip,
+    scroll::{self, Axes},
+    tooltip::{Tooltip, TooltipExt as _},
     widgets::{ButtonStyle, Buttons, Controls},
 };
 
@@ -287,7 +287,7 @@ impl RibbonDemo {
                 // against `editor::CONTEXT` rather than against focus, because
                 // the bar names the editor's chord whether or not the caret is
                 // still in it.
-                .tooltip(move |window, cx| match &action {
+                .with_tooltip(move |window, cx| match &action {
                     Some(action) => {
                         Tooltip::for_action_in(label, action.as_ref(), editor::CONTEXT, window, cx)
                     }
@@ -324,7 +324,7 @@ impl Render for RibbonDemo {
             .text_color(theme.text_faint)
             .child(format!(
                 "{} {}",
-                ui::keys::printed("secondary-e"),
+                ui::keys::printed("secondary-e", cx),
                 match formatting.fenceable {
                     true => "fences",
                     false => "is inline code",

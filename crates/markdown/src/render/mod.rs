@@ -17,8 +17,7 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
-use ui::AppExt as _;
-use ui::widgets::Layout as _;
+use ui::{AppExt as _, widgets::Layout as _};
 
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, CursorStyle, ElementId, FontStyle, FontWeight, Hsla,
@@ -30,7 +29,10 @@ use theme::{TextStyle, Theme, Typeset};
 
 use crate::{
     app::{preview, typography::Typography},
-    doc::{Align, Block, BlockKind, Doc, Form, Mark, Part, QuoteKind, Run, Text, quote_runs},
+    doc::{
+        Align, Block, BlockKind, Doc, Form, Mark, Part, QuoteKind, Run, SharedBlock, Text,
+        quote_runs,
+    },
     fence::{
         self, CODE_PADDING_X, CODE_PADDING_Y, copy_button, fence_band, fence_note, fence_panel,
     },
@@ -42,7 +44,7 @@ mod code;
 mod column;
 mod layouts;
 mod media;
-pub use media::hover_bookmark;
+pub use media::{Bookmark, hover_bookmark};
 pub mod selectable;
 mod source;
 mod table;
@@ -78,10 +80,17 @@ const INLINE_CODE_INSET_Y: f32 = 2.0;
 const MENTION_CARD_WIDTH: f32 = 320.0;
 /// Bookmark metrics. Notion's card: 180px of image beside the text, and a
 /// height that fits a title, two lines of blurb and a footer. A cover moves
-/// that image above the text and gives it the card's full width.
+/// that image above the text and gives it the card's full width at its own
+/// ratio, as Apple's link previews (`LPLinkView`) do.
 const CARD_HEIGHT: f32 = 116.0;
 const CARD_IMAGE_WIDTH: f32 = 180.0;
+/// A cover's height where the page has no image.
 const CARD_COVER_HEIGHT: f32 = 200.0;
+/// The tallest a cover grows; a taller image is cropped to it about its centre.
+const CARD_COVER_MAX: f32 = 400.0;
+/// Width over height of an Open Graph image, the 1200×630 Facebook, X,
+/// LinkedIn and Slack ask a page for: a cover's shape until its image is in.
+const CARD_COVER_RATIO: f32 = 1200.0 / 630.0;
 const CARD_PADDING: f32 = 14.0;
 const CARD_BORDER: f32 = 1.0;
 const CARD_ICON: f32 = 16.0;
@@ -295,6 +304,7 @@ pub struct Editing<'a> {
     /// [`Typography`] — a caller sizing one document apart from the rest
     /// passes [`Typography::scaled`].
     pub typography: Option<Typography>,
+    pub text_color: Option<Hsla>,
     /// Makes a task block's checkbox a control, and says who answers the
     /// press. `None` paints a mark.
     pub toggle: Option<Toggle>,
@@ -340,6 +350,16 @@ pub struct Editing<'a> {
     pub jump: Option<OnJump>,
 }
 
+impl Editing<'_> {
+    fn theme(&self, cx: &App) -> Theme {
+        let mut theme = Theme::of(cx).clone();
+        if let Some(color) = self.text_color {
+            theme.text = color;
+        }
+        theme
+    }
+}
+
 impl Default for Editing<'_> {
     fn default() -> Self {
         Self {
@@ -352,6 +372,7 @@ impl Default for Editing<'_> {
             placeholder: None,
             caption: Caption::default(),
             typography: None,
+            text_color: None,
             toggle: None,
             image: None,
             image_menu: None,
@@ -620,12 +641,11 @@ pub fn render(doc: &Doc, caption: Caption, window: &mut Window, cx: &mut App) ->
 
 /// Render a document with a caret and a selection in it.
 ///
-/// Both are paint-time concerns and nothing else: they read their positions off
-/// the shaped text's own layout handle, the same way the inline-code wash does,
-/// so nothing about layout depends on where the caret sits. An editor supplies
-/// the selection and owns the focus and the keys; painting a caret and a few
-/// quads is not worth a second renderer.
+/// Both are painted from the shaped text's own layout handle, the same way the
+/// inline-code wash is; layout does not depend on where the caret sits. The
+/// editor supplies the selection and owns the focus and the keys.
 pub fn render_with(doc: &Doc, editing: Editing, window: &mut Window, cx: &mut App) -> AnyElement {
+    let theme = editing.theme(cx);
     let Editing {
         selection,
         caret_on,
@@ -634,6 +654,7 @@ pub fn render_with(doc: &Doc, editing: Editing, window: &mut Window, cx: &mut Ap
         placeholder,
         caption,
         typography,
+        text_color: _,
         toggle,
         image,
         image_menu,
@@ -648,9 +669,6 @@ pub fn render_with(doc: &Doc, editing: Editing, window: &mut Window, cx: &mut Ap
         scroll,
         jump,
     } = editing;
-    // Cloned once so the theme is readable while `cx` stays free for the
-    // element state the copy button needs.
-    let theme = Theme::of(cx).clone();
     let typography = typography.unwrap_or_else(|| cx.typography());
     let highlight = crate::paint::marks::highlight_paint_of(cx);
     let find = crate::paint::find::find_paint_of(cx);
@@ -712,11 +730,11 @@ pub fn render_with(doc: &Doc, editing: Editing, window: &mut Window, cx: &mut Ap
         return column.into_any_element();
     };
 
-    let keys: Vec<u64> = doc
-        .blocks
-        .iter()
+    let keys: Vec<u64> = layouts
+        .hashes(&doc.blocks)
+        .into_iter()
         .zip(&runs)
-        .map(|(block, run)| block_key(block, *run, &typography, table_controls))
+        .map(|(hash, run)| block_key(hash, *run, &typography, table_controls))
         .collect();
     layouts.prune(&keys);
     let guesses: Vec<Guess> = doc
@@ -819,7 +837,7 @@ pub fn render_with(doc: &Doc, editing: Editing, window: &mut Window, cx: &mut Ap
 
 /// What [`Column`] builds a block from, owned so it can build one at prepaint.
 struct Owned {
-    blocks: Vec<Block>,
+    blocks: Vec<SharedBlock>,
     runs: Vec<Option<Run>>,
     gaps: Vec<Pixels>,
     selection: Option<Selection>,
@@ -962,12 +980,7 @@ fn quoted(
 
 /// What a block's height is cached under: its content and the type it is set
 /// in, so an edit elsewhere that shifts its index keeps the height.
-fn block_key(
-    block: &Block,
-    run: Option<Run>,
-    typography: &Typography,
-    table_controls: bool,
-) -> u64 {
+fn block_key(block: u64, run: Option<Run>, typography: &Typography, table_controls: bool) -> u64 {
     let mut hasher = DefaultHasher::new();
     table_controls.hash(&mut hasher);
     block.hash(&mut hasher);

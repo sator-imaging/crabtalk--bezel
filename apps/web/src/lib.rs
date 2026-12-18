@@ -14,10 +14,7 @@ use gpui::{
     App, AppContext as _, Application, ApplicationHandle, Bounds, Entity, WindowBounds,
     WindowOptions, px, size,
 };
-use theme::{
-    AppExt as _, Appearance, Theme,
-    appearance::{self, AppearanceMode},
-};
+use theme::{AppExt as _, Appearance, Theme, appearance::AppearanceMode};
 use wasm_bindgen::{JsCast as _, prelude::Closure, prelude::wasm_bindgen};
 
 /// The built-in palette, set in the Geist faces `ui::register_fonts` loads: the
@@ -122,38 +119,41 @@ pub fn start() {
     let handle = Application::with_platform(platform)
         .with_http_client(http_client)
         .run_embedded(move |cx: &mut App| {
-            if let Err(err) = ui::register_fonts(cx) {
+            cx.set_palette(palette);
+            if let Err(err) = ui::init(AppearanceMode::System, cx) {
                 log::error!("font registration failed: {err:?}");
             }
-            cx.set_palette(palette);
-            appearance::init(AppearanceMode::System, cx);
             gallery::init(cx);
             let bounds = Bounds::centered(None, size(px(1000.0), px(860.0)), cx);
-            let window = cx
-                .open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        ..Default::default()
+            let window = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                // No `observe_window` here, unlike the native app: it reconciles
+                // appearance synchronously during init, and on a mismatch that
+                // reaches `reapply_window_background`, which updates the window
+                // still being constructed.
+                move |_, cx| match section.as_deref() {
+                    Some(key) => cx.new(|cx| Gallery::embedded(key, example.as_deref(), cx)),
+                    None => match opening.as_deref() {
+                        Some(key) => cx.new(|cx| Gallery::showing(key, cx)),
+                        None => cx.new(Gallery::new),
                     },
-                    // No `observe_window` here, unlike the native app: it reconciles
-                    // appearance synchronously during init, and on a mismatch that
-                    // reaches `reapply_window_background`, which updates the window
-                    // still being constructed.
-                    move |_, cx| match section.as_deref() {
-                        Some(key) => cx.new(|cx| Gallery::embedded(key, example.as_deref(), cx)),
-                        None => match opening.as_deref() {
-                            Some(key) => cx.new(|cx| Gallery::showing(key, cx)),
-                            None => cx.new(Gallery::new),
-                        },
-                    },
-                )
-                .expect("failed to open the gallery window");
+                },
+            );
             cx.activate(true);
             // On the web this closure runs once the browser's graphics resolve,
             // after `run_embedded` has returned and the handle is stored.
-            if embedded && let Ok(gallery) = window.entity(cx) {
-                follow_page(gallery);
-            }
+            cx.spawn(async move |cx| match window.await {
+                Ok(window) => {
+                    if embedded && let Ok(gallery) = cx.update(|cx| window.entity(cx)) {
+                        follow_page(gallery);
+                    }
+                }
+                Err(error) => log::error!("failed to open the gallery window: {error:#}"),
+            })
+            .detach();
         });
     APPLICATION.with(|application| *application.borrow_mut() = Some(handle));
 }
