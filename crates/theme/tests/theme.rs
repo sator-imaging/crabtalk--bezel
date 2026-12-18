@@ -634,18 +634,6 @@ fn scrim_is_black_but_lighter_in_light_mode() {
     assert!(l.scrim().a < d.scrim().a);
 }
 
-#[test]
-fn mix_endpoints_and_midpoint() {
-    let a = hsla(0.0, 0.0, 0.0, 1.0);
-    let b = hsla(0.5, 1.0, 1.0, 0.0);
-    assert_eq!(mix(a, b, 0.0), a);
-    assert_eq!(mix(a, b, 1.0), b);
-    let mid = mix(a, b, 0.5);
-    assert!((mid.l - 0.5).abs() < 1e-6 && (mid.a - 0.5).abs() < 1e-6);
-    // Out-of-range t clamps.
-    assert_eq!(mix(a, b, 2.0), b);
-}
-
 /// The rule the library now derives nested corners from, rather than the
 /// values it happens to produce today: a row inside a card keeps its corners
 /// parallel to the card's, and an inset at least as deep as the radius
@@ -900,4 +888,27 @@ fn bundled_families_parse() {
     assert_eq!(families.len(), 27);
     let gruvbox = ThemeFamily::named("gruvbox").expect("gruvbox is bundled");
     assert!(gruvbox.theme(Appearance::Dark).is_some());
+}
+
+/// A selection is glass unless an app asks for a fill, in either appearance.
+#[test]
+fn a_selection_is_glass_unless_a_fill_is_asked_for() {
+    assert_eq!(
+        Brand::default().selection_material,
+        SelectionMaterial::Glass
+    );
+    let fill = Brand {
+        selection_material: SelectionMaterial::Fill,
+        ..Brand::default()
+    };
+    for appearance in [Appearance::Light, Appearance::Dark] {
+        assert_eq!(
+            Theme::branded(&Brand::default(), appearance).selection_material,
+            SelectionMaterial::Glass
+        );
+        assert_eq!(
+            Theme::branded(&fill, appearance).selection_material,
+            SelectionMaterial::Fill
+        );
+    }
 }

@@ -222,6 +222,8 @@ pub struct Theme {
     pub border: Hsla,
     /// Stronger border for focused/raised edges.
     pub border_strong: Hsla,
+    /// Canvas background grid dots.
+    pub canvas_grid: Hsla,
 
     // ---- paint: text ----
     /// Primary text. Translucent, like `text_muted` and `text_faint`: the
@@ -376,6 +378,8 @@ pub struct Theme {
     /// Whether components paint glass — translucent popovers and cards, and
     /// the lens. An opaque window can still carry it.
     pub glass: bool,
+    /// What a selected row or tab on window chrome is drawn with.
+    pub selection_material: crate::SelectionMaterial,
     /// The surfaces this theme can paint. Blur belongs to the look, not to
     /// the caller: Apple exposes no blur parameter on either family, only the
     /// thickness or the variant.
@@ -391,7 +395,7 @@ pub struct Theme {
     /// wash.
     pub drop_preview: SurfaceStyle,
     /// What a dragged item's floating copy paints on — see
-    /// `ui::drag::Carried::ghost`.
+    /// `ui::drag::ghost`.
     pub carried_surface: SurfaceStyle,
     /// Lens displacement amplitude, signed; negative inverts it.
     pub glass_magnify: f32,

@@ -113,14 +113,11 @@ impl TextField {
     }
 
     pub(super) fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(
-            previous_word_boundary(&self.content, self.cursor_offset()),
-            cx,
-        );
+        self.move_to(self.word_before(self.cursor_offset()), cx);
     }
 
     pub(super) fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(next_word_boundary(&self.content, self.cursor_offset()), cx);
+        self.move_to(self.word_after(self.cursor_offset()), cx);
     }
 
     pub(super) fn select_word_left(
@@ -129,10 +126,7 @@ impl TextField {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_to(
-            previous_word_boundary(&self.content, self.cursor_offset()),
-            cx,
-        );
+        self.select_to(self.word_before(self.cursor_offset()), cx);
     }
 
     pub(super) fn select_word_right(
@@ -141,7 +135,7 @@ impl TextField {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_to(next_word_boundary(&self.content, self.cursor_offset()), cx);
+        self.select_to(self.word_after(self.cursor_offset()), cx);
     }
 
     /// Every delete-by-unit action is "extend the selection over the unit, then
@@ -154,10 +148,7 @@ impl TextField {
         cx: &mut Context<Self>,
     ) {
         if self.selected_range.is_empty() {
-            self.select_to(
-                previous_word_boundary(&self.content, self.cursor_offset()),
-                cx,
-            );
+            self.select_to(self.word_before(self.cursor_offset()), cx);
         }
         self.replace_text_in_range(None, "", window, cx)
     }
@@ -169,7 +160,7 @@ impl TextField {
         cx: &mut Context<Self>,
     ) {
         if self.selected_range.is_empty() {
-            self.select_to(next_word_boundary(&self.content, self.cursor_offset()), cx);
+            self.select_to(self.word_after(self.cursor_offset()), cx);
         }
         self.replace_text_in_range(None, "", window, cx)
     }
@@ -241,30 +232,31 @@ impl TextField {
         self.select_span(span.start, span.end, cx);
     }
 
-    /// A right press: the caret to it unless it lands in the selection, and
-    /// the menu at it.
-    pub(super) fn on_right_mouse_down(
+    /// A secondary press: the caret to it unless it lands in the selection,
+    /// and the menu at it.
+    pub(super) fn on_secondary_press(
         &mut self,
-        event: &MouseDownEvent,
+        position: &Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let offset = self.index_for_mouse_position(event.position, self.line_height());
+        let offset = self.index_for_mouse_position(*position, self.line_height());
         let range = &self.selected_range;
         if range.is_empty() || offset < range.start || offset > range.end {
             self.move_to(offset, cx);
         }
         let items = crate::menu::edit_items(
-            !self.selected_range.is_empty(),
+            !self.secure && !self.selected_range.is_empty(),
             cx.read_from_clipboard()
                 .and_then(|item| item.text())
                 .is_some(),
             [&Cut, &Copy, &Paste, &SelectAll],
             window,
+            cx,
         );
         self.menu.open(
             (),
-            crate::context_menu::Place::At(event.position),
+            crate::context_menu::Place::At(*position),
             items,
             |this, path, window, cx| match crate::menu::Edit::at(path) {
                 Some(crate::menu::Edit::Cut) => this.cut(&Cut, window, cx),
@@ -301,6 +293,9 @@ impl TextField {
     ) -> Range<usize> {
         match self.chip_at(position, line_height) {
             Some(chip) if unit != Granularity::Char => chip,
+            _ if self.secure && unit == Granularity::Word => {
+                Granularity::Line.around(&self.content, offset)
+            }
             _ => unit.around(&self.content, offset),
         }
     }
@@ -314,7 +309,7 @@ impl TextField {
     /// this, and the caret is left wherever it was.
     pub(super) fn on_scroll_wheel(
         &mut self,
-        event: &gpui::ScrollWheelEvent,
+        event: &gpui::ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -362,7 +357,7 @@ impl TextField {
     }
 
     pub(super) fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.secure && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -370,7 +365,7 @@ impl TextField {
     }
 
     pub(super) fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.secure && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -406,7 +401,12 @@ impl TextField {
     /// starting where the caret was left. Type a run and it is one step; move
     /// the caret, or switch from typing to deleting, and the next one starts a
     /// group of its own.
+    ///
+    /// A secure field records nothing.
     pub(super) fn push_undo(&mut self, kind: EditKind, at: usize) {
+        if self.secure {
+            return;
+        }
         let before = (!joins_group(self.last_edit, kind, at)).then(|| self.snapshot());
         self.history.record(before);
     }

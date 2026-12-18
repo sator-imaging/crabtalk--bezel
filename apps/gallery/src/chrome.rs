@@ -3,6 +3,29 @@
 use crate::*;
 use theme::AppExt as _;
 
+/// The files the gallery's dialog lists: enough that the dialog runs past a
+/// short window and its body scrolls.
+const DISCARDED: [&str; 18] = [
+    "crates/ui/src/popover/modal.rs",
+    "crates/ui/src/popover/parts.rs",
+    "crates/ui/src/surface.rs",
+    "crates/ui/src/scroll.rs",
+    "crates/ui/src/menu.rs",
+    "crates/ui/src/combobox.rs",
+    "crates/ui/src/multi_select.rs",
+    "crates/ui/src/icon_picker.rs",
+    "crates/ui/src/palette.rs",
+    "crates/theme/src/theme/layout.rs",
+    "crates/theme/src/theme/colors.rs",
+    "crates/motion/src/lib.rs",
+    "crates/icons/src/lib.rs",
+    "apps/gallery/src/chrome.rs",
+    "apps/gallery/src/catalog.rs",
+    "apps/gallery/src/sections/controls.rs",
+    "crates/bezel/docs/dialog.md",
+    "README.md",
+];
+
 impl Gallery {
     /// The navigation rail: every component, one row each, the current one
     /// carrying the same selected wash a menu row does — this is the library
@@ -191,19 +214,14 @@ impl Gallery {
                             .text_style(TextStyle::Title3)
                             .child(SharedString::from(section.title)),
                     )
-                    // Customisation is editing the source, so say which file —
-                    // unless there is no file, which is worth saying too.
                     .child(
-                        match section.source {
-                            Some(path) => div()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(theme.font_mono.clone())
-                                .child(SharedString::from(path)),
-                            None => div().child("not built yet"),
-                        }
-                        .text_style(TextStyle::Subheadline)
-                        .text_color(theme.text_faint),
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(theme.font_mono.clone())
+                            .child(SharedString::from(section.source))
+                            .text_style(TextStyle::Subheadline)
+                            .text_color(theme.text_faint),
                     ),
             )
             .into_any_element()
@@ -354,19 +372,18 @@ impl Render for Gallery {
             let card = div()
                 .flex_1()
                 .min_w_0()
-                .h_full()
                 .flex()
                 .flex_col()
-                .bg(theme.surface)
+                .bg(theme.content_bg())
                 .overflow_hidden()
-                // Runs off the window's right and bottom edges, so the only
-                // corner that floats is the one that gets rounded. The seam it
-                // rounds against is the rail, so a drawer leaves it nothing to
-                // round and the pane meets the window edge.
+                // Floats clear of the window's right and bottom edges by
+                // `CONTENT_INSET`. A drawer leaves the rail nothing to float
+                // against, and the pane meets the window's edges.
                 .when(!compact, |card| {
-                    card.rounded_tl(px(Theme::panel_radius()))
-                        .border_t_1()
-                        .border_l_1()
+                    card.mr(px(Theme::CONTENT_INSET))
+                        .mb(px(Theme::CONTENT_INSET))
+                        .rounded(px(Theme::panel_radius()))
+                        .border_1()
                         .border_color(theme.border)
                 })
                 .child(self.header(section, &theme))
@@ -407,20 +424,19 @@ impl Render for Gallery {
             .on_action(cx.listener(Self::reset_frame_overlay_stats))
             .on_action(cx.listener(Self::toggle_full_screen))
             .on_action(cx.listener(Self::close_overlay))
-            .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
+            .on_secondary_press(cx.listener(
+                |view, position: &gpui::Point<gpui::Pixels>, window, cx| {
                     let items = ["Cut", "Copy", "Paste"].map(Item::action).to_vec();
                     view.context_menu.open(
                         Demo::Pointer,
-                        Place::At(event.position),
+                        Place::At(*position),
                         items,
                         |_, _, _, _| {},
                         window,
                         cx,
                     );
-                }),
-            )
+                },
+            ))
             .size_full()
             .bg(theme.window_bg())
             .font_family(theme.font_sans.clone())
@@ -490,47 +506,49 @@ impl Render for Gallery {
                 root.child(popover::modal(
                     "gallery-dialog",
                     window.viewport_size(),
-                    popover::dialog_card(&theme)
-                        .gap(px(12.0))
-                        .child(popover::dialog_title(&theme, "Discard changes?"))
-                        .child(popover::dialog_body(
-                            &theme,
-                            "This cannot be undone. The working tree keeps whatever \
-                             you have not saved.",
-                        ))
-                        .child(
-                            div()
-                                .mt(px(4.0))
-                                .flex()
-                                .flex_row()
-                                .justify_end()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .id("dialog-cancel")
-                                        .on_click(
-                                            cx.listener(|view, _, _, cx| view.close_dialog(cx)),
-                                        )
-                                        .child(theme.button(
-                                            "Cancel",
-                                            ButtonStyle::Ghost,
-                                            Some(Fade::new(view, "g-dialog-no")),
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .id("dialog-confirm")
-                                        .on_click(
-                                            cx.listener(|view, _, _, cx| view.close_dialog(cx)),
-                                        )
-                                        .child(theme.button(
-                                            "Discard",
-                                            ButtonStyle::Destructive,
-                                            None,
-                                        )),
-                                ),
-                        )
-                        .into_any_element(),
+                    popover::dialog(
+                        &theme,
+                        "gallery-dialog-body",
+                        popover::dialog_title(&theme, "Discard changes?"),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(popover::dialog_body(
+                                &theme,
+                                "This cannot be undone. The working tree keeps whatever \
+                                 you have not saved. These files lose their changes:",
+                            ))
+                            .children(DISCARDED.iter().map(|path| {
+                                div()
+                                    .text_style(TextStyle::Callout)
+                                    .text_color(theme.text_muted)
+                                    .child(*path)
+                            })),
+                        div()
+                            .mt(px(4.0))
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("dialog-cancel")
+                                    .on_click(cx.listener(|view, _, _, cx| view.close_dialog(cx)))
+                                    .child(theme.button(
+                                        "Cancel",
+                                        ButtonStyle::Ghost,
+                                        Some(Fade::new(view, "g-dialog-no")),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("dialog-confirm")
+                                    .on_click(cx.listener(|view, _, _, cx| view.close_dialog(cx)))
+                                    .child(theme.button("Discard", ButtonStyle::Destructive, None)),
+                            ),
+                    )
+                    .into_any_element(),
                     cx.listener(|view, _, _, cx| view.close_dialog(cx)),
                 ))
             })

@@ -1,5 +1,5 @@
 use crate::*;
-use ui::AppExt as _;
+use ui::{AppExt as _, tooltip::TooltipExt as _};
 
 impl Gallery {
     pub(crate) fn controls(
@@ -29,7 +29,8 @@ impl Gallery {
                         .flex_col()
                         .gap(px(10.0))
                         .child(self.controls.search.clone())
-                        .child(self.controls.filled.clone()),
+                        .child(self.controls.filled.clone())
+                        .child(self.controls.secret.clone()),
                 )
                 .into_any_element(),
 
@@ -196,6 +197,64 @@ impl Gallery {
                                     "labels-menu",
                                     self.controls.labels_picker.clone().into_any_element(),
                                     self.controls.labels_menu.closing_since(),
+                                ))
+                            }),
+                        ),
+                    )
+                    .into_any_element()
+            }
+
+            "icon-picker" => {
+                let open =
+                    self.controls.icon_menu.is_open() || self.controls.icon_menu.is_closing();
+                let mark = self
+                    .controls
+                    .icon
+                    .as_deref()
+                    .and_then(ui::icons::Icon::named)
+                    .unwrap_or(ui::icons::Icon::glyph(ui::icons::glyph::Users));
+                section
+                    .child(hint(
+                        &theme,
+                        "type to search every glyph by name, arrows move through \
+                         the grid, return takes one, and reset goes back to the \
+                         default.",
+                    ))
+                    .child(
+                        div().relative().child(
+                            popover::trigger_press(
+                                div()
+                                    .id("icon-trigger")
+                                    .size(px(32.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(Theme::control_radius()))
+                                    .cursor_pointer()
+                                    .hover(|el| el.bg(theme.element_hover))
+                                    .child(theme.icon(mark))
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        if view.controls.icon_menu.take_press_was_open() {
+                                            popover::close_popup(view, cx, |view: &mut Self| {
+                                                &mut view.controls.icon_menu
+                                            });
+                                        } else {
+                                            view.controls.icon_menu.open(());
+                                            let chosen = view.controls.icon.clone();
+                                            view.controls.icon_picker.update(cx, |picker, cx| {
+                                                picker.reset(chosen, window, cx)
+                                            });
+                                        }
+                                        cx.notify();
+                                    })),
+                                |view: &mut Self| &mut view.controls.icon_menu,
+                                cx,
+                            )
+                            .when(open, |trigger| {
+                                trigger.child(popover::anchored_menu_below(
+                                    "icon-menu",
+                                    self.controls.icon_picker.clone().into_any_element(),
+                                    self.controls.icon_menu.closing_since(),
                                 ))
                             }),
                         ),
@@ -396,7 +455,7 @@ impl Gallery {
                                     cx.notify();
                                 },
                             )
-                            .tooltip(move |window, cx| Tooltip::text(label, window, cx))
+                            .with_tooltip(move |window, cx| Tooltip::text(label, window, cx))
                             .into_any_element()
                         }),
                     ),
@@ -614,19 +673,31 @@ impl Gallery {
                     .into_any_element()
             }),
         );
-        let lensed = row().children(toolbar.into_iter().map(|(glyph, name)| {
-            theme
-                .icon_button(
-                    glyph,
-                    ButtonStyle::Ghost,
-                    Some(Fade::new(view, format!("lens-{name}"))),
+        let gallery = cx.entity();
+        let style = theme.popover_surface;
+        let lensed = surface::group("control-group-materials", move |_, _, _| {
+            row().children(toolbar.into_iter().map(move |(glyph, name)| {
+                let gallery = gallery.clone();
+                surface::of(
+                    SharedString::from(format!("lens-{name}")),
+                    style,
+                    move |theme, _, cx| {
+                        gallery.update(cx, |_, cx| {
+                            theme
+                                .icon_button(
+                                    glyph,
+                                    ButtonStyle::Ghost,
+                                    Some(Fade::new(view, format!("lens-{name}"))),
+                                )
+                                .rounded_full()
+                                .id(SharedString::from(format!("lens-{name}")))
+                                .on_click(cx.listener(move |view, _, _, cx| view.press(name, cx)))
+                        })
+                    },
                 )
-                .rounded_full()
-                .id(SharedString::from(format!("lens-{name}")))
-                .on_click(cx.listener(move |view, _, _, cx| view.press(name, cx)))
-                .surface(&theme, theme.popover_surface)
                 .into_any_element()
-        }));
+            }))
+        });
         let split = theme
             .control_group()
             .child(
@@ -752,6 +823,7 @@ impl Gallery {
 pub(crate) struct State {
     pub(crate) search: Entity<TextField>,
     pub(crate) filled: Entity<TextField>,
+    pub(crate) secret: Entity<TextField>,
     pub(crate) segment: usize,
     /// Which glyph segment the icon-only toggle group is on.
     pub(crate) segment_view: usize,
@@ -794,6 +866,11 @@ pub(crate) struct State {
     pub(crate) swatch: Option<usize>,
     pub(crate) picker: Entity<ui::color::ColorPicker>,
     _picker: gpui::Subscription,
+    /// The glyph the icon picker last answered; `None` draws the default.
+    pub(crate) icon: Option<SharedString>,
+    pub(crate) icon_menu: popover::Popup<()>,
+    pub(crate) icon_picker: Entity<ui::icon_picker::IconPicker>,
+    _icon_picker: gpui::Subscription,
 }
 
 impl State {
@@ -803,6 +880,19 @@ impl State {
             view.controls.swatch = None;
             cx.notify();
         });
+        let icon: Option<SharedString> = Some("rocket".into());
+        let icon_picker =
+            cx.new(|cx| ui::icon_picker::IconPicker::new(icons::CATEGORIES, icon.clone(), cx));
+        let _icon_picker = cx.subscribe(
+            &icon_picker,
+            |view, _, event: &ui::icon_picker::IconPickerEvent, cx| {
+                if let ui::icon_picker::IconPickerEvent::Picked(name) = event {
+                    view.controls.icon = Some(name.clone());
+                }
+                popover::close_popup(view, cx, |view: &mut Gallery| &mut view.controls.icon_menu);
+                cx.notify();
+            },
+        );
         let labels: Vec<(SharedString, bool)> =
             LABELS.iter().map(|&(name, on)| (name.into(), on)).collect();
         let labels_picker = cx.new(|cx| {
@@ -847,6 +937,11 @@ impl State {
                 field.set_content("Select me with shift-left", cx);
                 field
             }),
+            secret: cx.new(|cx| {
+                TextField::new(cx)
+                    .with_placeholder("Password")
+                    .with_secure(true)
+            }),
             segment: 0,
             segment_view: 0,
             expanded: true,
@@ -878,6 +973,10 @@ impl State {
             swatch: Some(7),
             picker,
             _picker,
+            icon,
+            icon_menu: popover::Popup::default(),
+            icon_picker,
+            _icon_picker,
             labels,
             labels_menu: popover::Popup::default(),
             labels_picker,

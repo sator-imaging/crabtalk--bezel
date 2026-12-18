@@ -10,17 +10,6 @@
 //! needs one: a focus handle, key bindings, the platform input handler, and
 //! turning a click into a position.
 
-use gpui::{
-    App, Context, CursorStyle, ElementInputHandler, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyContext, MouseButton, Render, Styled as _, Task, Window, canvas, div, prelude::*,
-};
-use markdown::{
-    Affinity, Annotation, AppExt as _, Block, BlockKind, BlockLayouts, Cursor, Doc, Form, Mark,
-    Part, Selection, Splice, Synced, Text, edit, edit::shortcut,
-};
-use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
-use theme::Theme;
-
 use crate::{
     anchor::{Anchor, AnchorId, Delta},
     document::{Change, Document, DocumentEvent, Tracked},
@@ -29,6 +18,17 @@ use crate::{
     slash::{Slash, SlashAction, SlashAt},
     text_size,
 };
+use gpui::{
+    App, Context, CursorStyle, ElementInputHandler, Entity, EventEmitter, FocusHandle, Focusable,
+    Hsla, KeyContext, MouseButton, Render, SharedString, Styled as _, Task, Window, canvas, div,
+    prelude::*,
+};
+use markdown::{
+    Affinity, Annotation, AppExt as _, Block, BlockKind, BlockLayouts, Cursor, Doc, Form, Mark,
+    Part, Selection, Splice, Synced, Text, Typography, edit, edit::shortcut,
+};
+use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
+use theme::Theme;
 
 mod anchors;
 mod blocks;
@@ -159,7 +159,7 @@ pub struct Formatting {
     /// What the caret's block is called in [`turns`], or `None` for a block the
     /// menu does not offer. Matched on the kind and a heading's level alone: a
     /// list numbered from 7 and a fence tagged `rs` report their row.
-    pub block: Option<gpui::SharedString>,
+    pub block: Option<SharedString>,
     /// The quote the caret's block sits in — see [`quotes`].
     pub quote: Option<markdown::Quoted>,
     /// Whether [`Mark::Code`] here makes a fence out of the selection rather
@@ -189,10 +189,6 @@ const PLACEHOLDER: &str = "Type / for commands";
 /// What tab inserts in the source, where there are no blocks to indent. Two
 /// spaces, which is what markdown's own nesting is written in.
 const INDENT: &str = "  ";
-
-/// Half the caret's blink period — `ui::TextField`'s, which is the 500ms on,
-/// 500ms off macOS itself uses.
-const BLINK: Duration = Duration::from_millis(500);
 
 /// The handle's box. Wide enough to be hit without crowding the margin; how
 /// far left of the text it sits is [`Layout::text_inset`](crate::Layout).
@@ -259,11 +255,14 @@ fn line_end(at: Cursor, doc: &Doc) -> Cursor {
 /// typed into it is markup, and its lines are laid out one per source line.
 fn source_doc(source: &str) -> Doc {
     Doc {
-        blocks: vec![Block::new(BlockKind::Code {
-            language: Some(markdown::source::LANGUAGES[0].to_string()),
-            code: Text::plain(source),
-            height: None,
-        })],
+        blocks: vec![
+            Block::new(BlockKind::Code {
+                language: Some(markdown::source::LANGUAGES[0].to_string()),
+                code: Text::plain(source),
+                height: None,
+            })
+            .into(),
+        ],
     }
 }
 
@@ -344,6 +343,7 @@ pub struct Editor {
     /// Which of the editor's own affordances paint. The app's, so one document
     /// can carry the lot and another none of it.
     chrome: Chrome,
+    placeholder: Option<SharedString>,
     /// In [`Mode::Source`] `doc` is one fenced block holding the markdown, so
     /// every operation below that is about *blocks* asks [`Editor::blocks`]
     /// first.
@@ -359,10 +359,7 @@ pub struct Editor {
     /// caret. Only paint knows this, so the renderer fills it.
     layouts: BlockLayouts,
     run: Run,
-    /// Which half of the blink the caret is in. Flipped by [`Self::start_blink`].
-    caret_on: bool,
-    /// The blink, alive only while the document holds focus.
-    blink: Option<Task<()>>,
+    blink: ui::input::Blink,
     anchors: Vec<Anchor>,
     /// Ranges washed for one frame's worth of the app's say — find hits. Not
     /// mapped through edits and not in the history: the app sets them again.
@@ -446,6 +443,9 @@ pub struct Editor {
     /// What the chords move is the shared adjustment on top of this; the base
     /// itself is the app's alone.
     text_size: Option<f32>,
+    /// Overrides document text-size settings for an embedded editing surface.
+    pub typography: Option<Typography>,
+    pub text_color: Option<Hsla>,
     /// The directory relative image paths resolve against.
     base: Option<std::path::PathBuf>,
     image_overlay: Option<markdown::ImageOverlay>,
@@ -491,12 +491,12 @@ impl Editor {
             source_view: None,
             source_spans: None,
             chrome: Chrome::default(),
+            placeholder: None,
             focus_handle: cx.focus_handle(),
             marked: None,
             layouts: BlockLayouts::default(),
             run: Run::default(),
-            caret_on: true,
-            blink: None,
+            blink: Default::default(),
             washes: Vec::new(),
             stored: Vec::new(),
             slash: None,
@@ -529,6 +529,8 @@ impl Editor {
             goal: None,
             handle_at: None,
             text_size: None,
+            typography: None,
+            text_color: None,
             base: None,
             image_overlay: None,
             image_overlay_corner: markdown::ImageOverlayCorner::default(),
@@ -544,6 +546,11 @@ impl Editor {
     /// Which of the editor's own affordances to paint. See [`Chrome`].
     pub fn with_chrome(mut self, chrome: Chrome) -> Self {
         self.chrome = chrome;
+        self
+    }
+
+    pub fn with_placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
+        self.placeholder = Some(placeholder.into());
         self
     }
 
@@ -607,6 +614,13 @@ impl Editor {
     /// screen.
     pub fn text_size(&self) -> Option<f32> {
         self.text_size
+    }
+
+    pub fn resolved_typography(&self, cx: &App) -> Typography {
+        self.typography.unwrap_or_else(|| {
+            cx.typography()
+                .scaled(text_size::resolve(self.text_size, cx) / theme::base_text_size())
+        })
     }
 
     /// Resolve relative image paths against `dir` — the document's own folder,
