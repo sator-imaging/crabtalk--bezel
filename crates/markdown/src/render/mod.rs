@@ -17,8 +17,7 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
-use ui::AppExt as _;
-use ui::widgets::Layout as _;
+use ui::{AppExt as _, widgets::Layout as _};
 
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, CursorStyle, ElementId, FontStyle, FontWeight, Hsla,
@@ -30,7 +29,10 @@ use theme::{TextStyle, Theme, Typeset};
 
 use crate::{
     app::{preview, typography::Typography},
-    doc::{Align, Block, BlockKind, Doc, Form, Mark, Part, QuoteKind, Run, Text, quote_runs},
+    doc::{
+        Align, Block, BlockKind, Doc, Form, Mark, Part, QuoteKind, Run, SharedBlock, Text,
+        quote_runs,
+    },
     fence::{
         self, CODE_PADDING_X, CODE_PADDING_Y, copy_button, fence_band, fence_note, fence_panel,
     },
@@ -42,7 +44,7 @@ mod code;
 mod column;
 mod layouts;
 mod media;
-pub use media::hover_bookmark;
+pub use media::{Bookmark, hover_bookmark};
 pub mod selectable;
 mod source;
 mod table;
@@ -78,10 +80,17 @@ const INLINE_CODE_INSET_Y: f32 = 2.0;
 const MENTION_CARD_WIDTH: f32 = 320.0;
 /// Bookmark metrics. Notion's card: 180px of image beside the text, and a
 /// height that fits a title, two lines of blurb and a footer. A cover moves
-/// that image above the text and gives it the card's full width.
+/// that image above the text and gives it the card's full width at its own
+/// ratio, as Apple's link previews (`LPLinkView`) do.
 const CARD_HEIGHT: f32 = 116.0;
 const CARD_IMAGE_WIDTH: f32 = 180.0;
+/// A cover's height where the page has no image.
 const CARD_COVER_HEIGHT: f32 = 200.0;
+/// The tallest a cover grows; a taller image is cropped to it about its centre.
+const CARD_COVER_MAX: f32 = 400.0;
+/// Width over height of an Open Graph image, the 1200×630 Facebook, X,
+/// LinkedIn and Slack ask a page for: a cover's shape until its image is in.
+const CARD_COVER_RATIO: f32 = 1200.0 / 630.0;
 const CARD_PADDING: f32 = 14.0;
 const CARD_BORDER: f32 = 1.0;
 const CARD_ICON: f32 = 16.0;
@@ -295,6 +304,10 @@ pub struct Editing<'a> {
     /// [`Typography`] — a caller sizing one document apart from the rest
     /// passes [`Typography::scaled`].
     pub typography: Option<Typography>,
+    pub text_color: Option<Hsla>,
+    /// The face the document's text is set in. `None` takes the theme's
+    /// body face.
+    pub font: Option<SharedString>,
     /// Makes a task block's checkbox a control, and says who answers the
     /// press. `None` paints a mark.
     pub toggle: Option<Toggle>,
@@ -340,6 +353,19 @@ pub struct Editing<'a> {
     pub jump: Option<OnJump>,
 }
 
+impl Editing<'_> {
+    fn theme(&self, cx: &App) -> Theme {
+        let mut theme = Theme::of(cx).clone();
+        if let Some(color) = self.text_color {
+            theme.text = color;
+        }
+        if let Some(font) = &self.font {
+            theme.font_body = font.clone();
+        }
+        theme
+    }
+}
+
 impl Default for Editing<'_> {
     fn default() -> Self {
         Self {
@@ -352,6 +378,8 @@ impl Default for Editing<'_> {
             placeholder: None,
             caption: Caption::default(),
             typography: None,
+            text_color: None,
+            font: None,
             toggle: None,
             image: None,
             image_menu: None,
@@ -620,12 +648,11 @@ pub fn render(doc: &Doc, caption: Caption, window: &mut Window, cx: &mut App) ->
 
 /// Render a document with a caret and a selection in it.
 ///
-/// Both are paint-time concerns and nothing else: they read their positions off
-/// the shaped text's own layout handle, the same way the inline-code wash does,
-/// so nothing about layout depends on where the caret sits. An editor supplies
-/// the selection and owns the focus and the keys; painting a caret and a few
-/// quads is not worth a second renderer.
+/// Both are painted from the shaped text's own layout handle, the same way the
+/// inline-code wash is; layout does not depend on where the caret sits. The
+/// editor supplies the selection and owns the focus and the keys.
 pub fn render_with(doc: &Doc, editing: Editing, window: &mut Window, cx: &mut App) -> AnyElement {
+    let theme = editing.theme(cx);
     let Editing {
         selection,
         caret_on,
@@ -634,6 +661,8 @@ pub fn render_with(doc: &Doc, editing: Editing, window: &mut Window, cx: &mut Ap
         placeholder,
         caption,
         typography,
+        text_color: _,
+        font: _,
         toggle,
         image,
         image_menu,
@@ -648,9 +677,6 @@ pub fn render_with(doc: &Doc, editing: Editing, window: &mut Window, cx: &mut Ap
         scroll,
         jump,
     } = editing;
-    // Cloned once so the theme is readable while `cx` stays free for the
-    // element state the copy button needs.
-    let theme = Theme::of(cx).clone();
     let typography = typography.unwrap_or_else(|| cx.typography());
     let highlight = crate::paint::marks::highlight_paint_of(cx);
     let find = crate::paint::find::find_paint_of(cx);
@@ -669,6 +695,7 @@ pub fn render_with(doc: &Doc, editing: Editing, window: &mut Window, cx: &mut Ap
         })
         .collect();
     let runs = quote_runs(doc.blocks.iter().map(|block| (block.quote, block.indent)));
+    let widest = widest_numbers(doc);
 
     let Some(layouts) = layouts else {
         let mut column = div().flex().flex_col();
@@ -701,22 +728,24 @@ pub fn render_with(doc: &Doc, editing: Editing, window: &mut Window, cx: &mut Ap
                 comment,
                 jump: jump.as_ref(),
             };
-            let quote = Quote {
+            let standing = Standing {
                 run: runs[ix],
                 gap: gaps[ix],
+                widest: widest[ix],
             };
             column = column.child(
-                block_box(block, quote, overlay, &typography, &theme, window, cx).mt(gaps[ix]),
+                block_box(block, standing, overlay, &typography, &theme, window, cx).mt(gaps[ix]),
             );
         }
         return column.into_any_element();
     };
 
-    let keys: Vec<u64> = doc
-        .blocks
-        .iter()
+    let keys: Vec<u64> = layouts
+        .hashes(&doc.blocks)
+        .into_iter()
         .zip(&runs)
-        .map(|(block, run)| block_key(block, *run, &typography, table_controls))
+        .zip(&widest)
+        .map(|((hash, run), widest)| block_key(hash, *run, *widest, &typography, table_controls))
         .collect();
     layouts.prune(&keys);
     let guesses: Vec<Guess> = doc
@@ -737,6 +766,7 @@ pub fn render_with(doc: &Doc, editing: Editing, window: &mut Window, cx: &mut Ap
     let owned = Owned {
         blocks: doc.blocks.clone(),
         runs,
+        widest,
         gaps: gaps.clone(),
         selection,
         caret_on,
@@ -798,13 +828,14 @@ pub fn render_with(doc: &Doc, editing: Editing, window: &mut Window, cx: &mut Ap
                 comment: owned.comment,
                 jump: owned.jump.as_ref(),
             };
-            let quote = Quote {
+            let standing = Standing {
                 run: owned.runs[ix],
                 gap: owned.gaps[ix],
+                widest: owned.widest[ix],
             };
             block_box(
                 &owned.blocks[ix],
-                quote,
+                standing,
                 overlay,
                 &owned.typography,
                 &owned.theme,
@@ -819,8 +850,9 @@ pub fn render_with(doc: &Doc, editing: Editing, window: &mut Window, cx: &mut Ap
 
 /// What [`Column`] builds a block from, owned so it can build one at prepaint.
 struct Owned {
-    blocks: Vec<Block>,
+    blocks: Vec<SharedBlock>,
     runs: Vec<Option<Run>>,
+    widest: Vec<Option<u64>>,
     gaps: Vec<Pixels>,
     selection: Option<Selection>,
     caret_on: bool,
@@ -846,12 +878,14 @@ struct Owned {
     theme: Theme,
 }
 
-/// Where a block stands in a blockquote, and the gap above it that a bar
-/// carried on from the block before has to cross.
+/// Where a block stands among its neighbours: in a blockquote, with the gap
+/// above it that a bar carried on from the block before has to cross, and in
+/// an ordered list, with that list's widest number.
 #[derive(Clone, Copy)]
-struct Quote {
+struct Standing {
     run: Option<Run>,
     gap: Pixels,
+    widest: Option<u64>,
 }
 
 /// The space between a blockquote's bar and the text inside it.
@@ -862,7 +896,7 @@ const QUOTE_BAR: f32 = 2.0;
 /// block itself.
 fn block_box(
     block: &Block,
-    quote: Quote,
+    standing: Standing,
     overlay: Overlay,
     typography: &Typography,
     theme: &Theme,
@@ -905,8 +939,16 @@ fn block_box(
                 })
                 .child(quoted(
                     block,
-                    quote,
-                    block_element(block, overlay, typography, theme, window, cx),
+                    standing,
+                    block_element(
+                        block,
+                        standing.widest,
+                        overlay,
+                        typography,
+                        theme,
+                        window,
+                        cx,
+                    ),
                     typography,
                     theme,
                 )),
@@ -920,7 +962,7 @@ fn block_box(
 /// the block before it, so a run shows one unbroken bar.
 fn quoted(
     block: &Block,
-    quote: Quote,
+    quote: Standing,
     element: AnyElement,
     typography: &Typography,
     theme: &Theme,
@@ -960,17 +1002,20 @@ fn quoted(
         .into_any_element()
 }
 
-/// What a block's height is cached under: its content and the type it is set
-/// in, so an edit elsewhere that shifts its index keeps the height.
+/// What a block's height is cached under: its content, its list's widest
+/// number and the type it is set in, so an edit elsewhere that shifts its
+/// index keeps the height.
 fn block_key(
-    block: &Block,
+    block: u64,
     run: Option<Run>,
+    widest: Option<u64>,
     typography: &Typography,
     table_controls: bool,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
     table_controls.hash(&mut hasher);
     block.hash(&mut hasher);
+    widest.hash(&mut hasher);
     run.map(|run| run.first).hash(&mut hasher);
     typography.body.size().to_bits().hash(&mut hasher);
     typography.body.line_height().to_bits().hash(&mut hasher);
@@ -1049,6 +1094,7 @@ fn tight(previous: &Block, next: &Block) -> bool {
 
 fn block_element(
     block: &Block,
+    widest: Option<u64>,
     overlay: Overlay,
     typography: &Typography,
     theme: &Theme,
@@ -1082,14 +1128,7 @@ fn block_element(
             marker_row(disc(typography, theme), text, body, typography, theme, cx)
         }
         BlockKind::Ordered { number, text } => marker_row(
-            div()
-                .flex_none()
-                .w(px(MARKER_WIDTH))
-                .text_size(px(typography.body.size()))
-                .line_height(px(typography.body.line_height()))
-                .text_color(theme.text_muted)
-                .child(SharedString::from(format!("{number}.")))
-                .into_any_element(),
+            ordinal(*number, widest, typography, theme, window),
             text,
             body,
             typography,
@@ -1111,29 +1150,25 @@ fn block_element(
         } => {
             let overlay = overlay.at(Part::Code);
             let height = overlay.held_height().or(*height);
-            // The caret in the fence gives the source back. A painted block is
-            // still an editable one, and typing into it otherwise edits what
-            // the reader cannot see.
-            let fence = overlay
-                .caret()
-                .is_none()
-                .then(|| {
-                    Some(fence::Fence {
-                        language: language.as_deref()?,
-                        code: &code.text,
-                        height,
-                        rewrite: overlay.fence.map(|host| {
-                            let (rewrite, ix) = (host.rewrite.clone(), overlay.block);
-                            Rc::new(move |code: String, window: &mut Window, cx: &mut App| {
-                                rewrite(ix, code, window, cx)
-                            }) as fence::Rewrite
-                        }),
-                    })
-                })
-                .flatten();
-            let painted = match fence {
-                Some(fence) => fence::render(&fence, overlay.block, window, cx),
-                None => fence::Painted::Code(None),
+            let fence = language.as_deref().map(|language| fence::Fence {
+                language,
+                code: &code.text,
+                height,
+                rewrite: overlay.fence.map(|host| {
+                    let (rewrite, ix) = (host.rewrite.clone(), overlay.block);
+                    Rc::new(move |code: String, window: &mut Window, cx: &mut App| {
+                        rewrite(ix, code, window, cx)
+                    }) as fence::Rewrite
+                }),
+            });
+            // The caret in the fence gives the source back, under the same
+            // note as without it.
+            let painted = match (fence, overlay.caret()) {
+                (Some(fence), None) => fence::render(&fence, overlay.block, window, cx),
+                (Some(fence), Some(_)) => {
+                    fence::Painted::Code(fence::note(&fence, overlay.block, window, cx))
+                }
+                (None, _) => fence::Painted::Code(None),
             };
             match painted {
                 // Painted, there is no text under the selection to carry it —
@@ -1216,6 +1251,60 @@ fn block_element(
             .bg(theme.border)
             .into_any_element(),
     }
+}
+
+/// An ordered item's number, right-aligned in a column as wide as its list's
+/// longest number set in zeros, and never narrower than the other markers'.
+fn ordinal(
+    number: u64,
+    widest: Option<u64>,
+    typography: &Typography,
+    theme: &Theme,
+    window: &Window,
+) -> AnyElement {
+    let size = px(typography.body.size());
+    let digits = widest.unwrap_or(number).max(number).to_string().len();
+    let widest = SharedString::from(format!("{}.", "0".repeat(digits)));
+    let run = TextRun {
+        len: widest.len(),
+        font: font(theme.font_body.clone()),
+        color: theme.text_muted,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let width = window
+        .text_system()
+        .shape_line(widest, size, &[run], None)
+        .width
+        .ceil();
+    div()
+        .flex_none()
+        .w(width.max(px(MARKER_WIDTH)))
+        .flex()
+        .justify_end()
+        .whitespace_nowrap()
+        .text_size(size)
+        .line_height(px(typography.body.line_height()))
+        .text_color(theme.text_muted)
+        .child(SharedString::from(format!("{number}.")))
+        .into_any_element()
+}
+
+/// The widest number of each block's ordered list, `None` for a block that is
+/// not an ordered item.
+fn widest_numbers(doc: &Doc) -> Vec<Option<u64>> {
+    let lists = doc.ordered_lists();
+    let mut widest = vec![0u64; lists.len()];
+    for (ix, list) in lists.iter().enumerate() {
+        if let (Some(first), BlockKind::Ordered { number, .. }) = (list, &doc.blocks[ix].kind) {
+            widest[*first] = widest[*first].max(*number);
+        }
+    }
+    lists
+        .into_iter()
+        .map(|list| list.map(|first| widest[first]))
+        .collect()
 }
 
 /// A real 5px disc rather than the "•" glyph, which reads too small at body size.

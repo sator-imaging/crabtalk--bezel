@@ -13,9 +13,9 @@ crates/motion    animation vocabulary     (the Animation/transition layer)
 crates/ui        components               (the View layer)
 crates/icons     the icon set             (ported from Lucide, generated, not in git)
 crates/markdown  block document model     (markdown in, markdown out; painted)
-crates/blocks    painted fenced blocks    (one feature per block)
 crates/editor    the editing surface      (keys, IME, undo, anchors, menus)
 apps/gallery     the documentation — a rail of every component, live
+apps/showcase    the README video — a scripted tour, rendered or recorded
 ```
 
 Libraries in `crates/`, binaries in `apps/`, each depending only downward:
@@ -30,13 +30,13 @@ window that paints shapes but no text, one text system holding the fonts while
 the other draws the frame. A test there type-annotates values from every layer
 as `bezel::gpui` types, so a split graph stops compiling.
 
-It carries only the layers every app paints with. `markdown`, `syntax`,
-`blocks` and `terminal` are peers a consumer names itself: re-exporting `syntax`
+It carries only the layers every app paints with. `markdown`, `syntax`
+and `terminal` are peers a consumer names itself: re-exporting `syntax`
 made every consumer compile seven C grammars to get a button and broke
 `wasm32-unknown-unknown` outright, where that C has no libc. Highlighting is a
 seam (`markdown::AppExt::set_highlighter`), so tree-sitter is one answer to it rather
 than the answer; painting a fence is the same shape
-(`markdown::AppExt::set_block_renderer`, answered by `blocks`). Neither is a feature on
+(`markdown::AppExt::set_block_renderer`). Neither is a feature on
 the seam crate, because cargo unions features across a graph: one a dependency
 turns on is one no consumer can turn off. `gpui_platform` is carried under a
 `platform` feature, off by default — a wasm consumer reaching for the browser
@@ -116,16 +116,15 @@ the menus — *which key does it* against `markdown`'s *what an edit does*. Its
 chords are `ui::TextField`'s, and so are its rules: vertical motion is geometry
 through the painted layouts rather than arithmetic on line numbers, and undo
 coalesces by adjacency rather than by a pause, so there is no timing threshold
-to invent. `history` holds whole-document snapshots, which is why comment
-anchors sit beside them: an undo restores a whole document, leaving no delta an
-app could map its own copy of a range through.
+to invent. `history` holds whole-document snapshots, the comment anchors with
+them.
 
 ## Dependencies
 
 gpui comes from crates.io as `bezel-gpui`, published from our fork
-[crabtalk/zed](https://github.com/crabtalk/zed) with the whole crate closure
+[crabtalk/gpui](https://github.com/crabtalk/gpui) with the whole crate closure
 renamed. The workspace renames it back —
-`gpui = { package = "bezel-gpui", version = "0.3" }` — so the `gpui::` paths the
+`gpui = { package = "bezel-gpui", version = "0.4" }` — so the `gpui::` paths the
 macros expect still resolve and a consumer writes plain registry dependencies.
 `gpui`, `gpui_platform` and `gpui_web` must resolve to the **same** version.
 

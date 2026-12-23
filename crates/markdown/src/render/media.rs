@@ -2,17 +2,58 @@
 
 use super::*;
 use gpui::ClickEvent;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
+use ui::context_menu::SecondaryPress as _;
 
 /// How far a press may travel before its release is a drag, not a click on a
 /// picture.
 const DRAG_SLOP: f64 = 2.0;
+/// How many pictures [`Shown`] holds; past it the least recently painted one
+/// is dropped.
+const SHOWN_CAPACITY: usize = 64;
 
-/// The last image each picture on disk or the web decoded to.
+/// The last image each picture on disk or the web decoded to, with the clock
+/// reading it was last painted at.
 #[derive(Default)]
-struct Shown(std::collections::HashMap<gpui::Resource, Arc<gpui::RenderImage>>);
+struct Shown {
+    images: HashMap<gpui::Resource, (Arc<gpui::RenderImage>, u64)>,
+    clock: u64,
+}
 
 impl gpui::Global for Shown {}
+
+impl Shown {
+    /// Records `image` as what `resource` last decoded to.
+    fn show(&mut self, resource: &gpui::Resource, image: &Arc<gpui::RenderImage>) {
+        self.clock += 1;
+        if let Some((shown, painted)) = self.images.get_mut(resource) {
+            *painted = self.clock;
+            if !Arc::ptr_eq(shown, image) {
+                *shown = image.clone();
+            }
+            return;
+        }
+        if self.images.len() >= SHOWN_CAPACITY
+            && let Some(oldest) = self
+                .images
+                .iter()
+                .min_by_key(|(_, (_, painted))| *painted)
+                .map(|(resource, _)| resource.clone())
+        {
+            self.images.remove(&oldest);
+        }
+        self.images
+            .insert(resource.clone(), (image.clone(), self.clock));
+    }
+
+    /// The image `resource` last decoded to, if it is still held.
+    fn last(&mut self, resource: &gpui::Resource) -> Option<Arc<gpui::RenderImage>> {
+        self.clock += 1;
+        let (image, painted) = self.images.get_mut(resource)?;
+        *painted = self.clock;
+        Some(image.clone())
+    }
+}
 
 /// `source` as it should paint this frame: what it loaded to, or while it is
 /// loading again — its cached copy dropped because the file changed — or
@@ -24,13 +65,11 @@ fn steady(source: ImageSource, window: &mut Window, cx: &mut App) -> ImageSource
     };
     match window.use_asset::<gpui::ImgResourceLoader>(resource, cx) {
         Some(Ok(image)) => {
-            cx.default_global::<Shown>()
-                .0
-                .insert(resource.clone(), image.clone());
+            cx.default_global::<Shown>().show(resource, &image);
             ImageSource::Render(image)
         }
-        _ => match cx.default_global::<Shown>().0.get(resource) {
-            Some(image) => ImageSource::Render(image.clone()),
+        _ => match cx.default_global::<Shown>().last(resource) {
+            Some(image) => ImageSource::Render(image),
             None => source,
         },
     }
@@ -98,9 +137,9 @@ pub(super) fn image(
                 })
             })
             .when_some(overlay.image_menu.cloned(), |el, on_menu| {
-                el.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                el.on_secondary_press(move |position, window, cx| {
                     cx.stop_propagation();
-                    on_menu(ix, event.position, window, cx);
+                    on_menu(ix, *position, window, cx);
                 })
             })
             .children(overlay.layouts.map(|layouts| {
@@ -180,15 +219,6 @@ pub(super) fn image(
         .into_any_element()
 }
 
-/// A bookmark, in Notion's proportions: a fixed-height row with the text on the
-/// left and an image panel of a fixed width on the right, all of it one click
-/// target. [`Form::Embed`] turns the row into a column and gives the image the
-/// card's full width instead.
-///
-/// The row is a fixed height with its footer pinned to the bottom, because a
-/// preview resolves *after* the card has painted — a blurb arriving into a box
-/// that grows would shove every block below it down the page. An embed's cover
-/// holds that height, so its text hugs.
 pub(super) fn bookmark(
     ix: usize,
     url: &str,
@@ -198,105 +228,213 @@ pub(super) fn bookmark(
     theme: &Theme,
     cx: &App,
 ) -> AnyElement {
-    let preview = crate::app::link::preview(crate::Link::new(url, base), cx).unwrap_or_default();
-    let host = SharedString::from(preview::host(url).to_string());
-    let label = preview.label.clone().unwrap_or_else(|| host.clone());
-    let title = preview
-        .title
-        .clone()
-        .unwrap_or_else(|| SharedString::from(url.to_string()));
+    Bookmark {
+        link: crate::Link::new(url, base),
+        form,
+        typography: *typography,
+        height: None,
+    }
+    .element(ix, theme, cx)
+}
 
-    // Owned, because the image panel's fallback outlives this call: gpui asks
-    // for the replacement element only once the fetch has failed.
-    let (icon, muted, wash) = (preview.icon.clone(), theme.text_muted, theme.element_hover);
-    let site = host.clone();
-    let mark = move |size: f32| {
-        let host = site.clone();
-        match icon.clone() {
-            Some(icon) => img(icon)
-                .size(px(size))
-                .rounded(px(size / 4.0))
-                .with_fallback(move || initial(&host, size, muted, wash))
-                .into_any_element(),
-            None => initial(&host, size, muted, wash),
-        }
-    };
+pub struct Bookmark<'a> {
+    pub link: crate::Link<'a>,
+    pub form: Form,
+    pub typography: Typography,
+    /// A bounded card's total height in screen pixels.
+    pub height: Option<Pixels>,
+}
 
-    let words = div()
-        .flex()
-        .flex_col()
-        .min_w_0()
-        .px(px(CARD_PADDING))
-        .py(px(CARD_PADDING - 2.0))
-        .child(
+impl Bookmark<'_> {
+    pub fn render(self, cx: &App) -> AnyElement {
+        self.element(0, Theme::of(cx), cx)
+    }
+
+    fn element(self, ix: usize, theme: &Theme, cx: &App) -> AnyElement {
+        let Self {
+            link,
+            form,
+            typography,
+            height,
+        } = self;
+        let crate::Link { url, base, .. } = link;
+        let scale = typography.body.size() / cx.typography().body.size();
+        let preview =
+            crate::app::link::preview(crate::Link::new(url, base), cx).unwrap_or_default();
+        let host = SharedString::from(preview::host(url).to_string());
+        let label = preview.label.clone().unwrap_or_else(|| host.clone());
+        let title = preview
+            .title
+            .clone()
+            .unwrap_or_else(|| SharedString::from(url.to_string()));
+
+        // Owned, because the image panel's fallback outlives this call: gpui asks
+        // for the replacement element only once the fetch has failed.
+        let (icon, muted, wash) = (preview.icon.clone(), theme.text_muted, theme.element_hover);
+        let site = host.clone();
+        let mark = move |size: f32| {
+            let host = site.clone();
+            match icon.clone() {
+                Some(icon) => img(icon)
+                    .size(px(size))
+                    .rounded(px(size / 4.0))
+                    .with_fallback(move || initial(&host, size, muted, wash))
+                    .into_any_element(),
+                None => initial(&host, size, muted, wash),
+            }
+        };
+
+        let padding = (CARD_PADDING - 2.0) * scale * 2.0 + CARD_BORDER * 2.0;
+        let footer = typography.card.line_height() + 6.0 * scale;
+        let title_lines = if height.is_some_and(|height| {
+            height.as_f32() < padding + footer + typography.body.line_height() * 2.0
+        }) {
+            1
+        } else {
+            2
+        };
+        let show_description = height.is_none_or(|height| {
+            height.as_f32()
+                >= padding
+                    + footer
+                    + typography.body.line_height() * title_lines as f32
+                    + typography.card.line_height() * 2.0
+        });
+        let words = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .px(px(CARD_PADDING * scale))
+            .py(px((CARD_PADDING - 2.0) * scale))
+            .child(
+                div()
+                    .when(height.is_none(), |el| el.truncate())
+                    .when(height.is_some(), |el| el.line_clamp(title_lines))
+                    .text_size(px(typography.body.size()))
+                    .line_height(px(typography.body.line_height()))
+                    .text_color(theme.text)
+                    .child(title),
+            )
+            .children(
+                preview
+                    .description
+                    .filter(|_| show_description)
+                    .map(|blurb| {
+                        div()
+                            .line_clamp(2)
+                            .text_size(px(typography.card.size()))
+                            .line_height(px(typography.card.line_height()))
+                            .text_color(theme.text_muted)
+                            .child(blurb)
+                    }),
+            )
+            .child(
+                div()
+                    .mt_auto()
+                    .flex_none()
+                    .pt(px(6.0 * scale))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0 * scale))
+                    .text_size(px(typography.card.size()))
+                    .text_color(theme.text_muted)
+                    .child(mark(CARD_ICON * scale))
+                    .child(div().truncate().child(label)),
+            );
+
+        let embed = matches!(form, Form::Embed(_));
+        let pictured = preview.image.is_some();
+        // A cover is the card's width at its image's own ratio, cropped about
+        // its centre past `cap`; [`CARD_COVER_RATIO`] holds its place until
+        // the image is in. A side picture fills its fixed panel.
+        let cap: gpui::Length = match height {
+            Some(_) => gpui::relative(1.).into(),
+            None => px(CARD_COVER_MAX * scale).into(),
+        };
+        let stand_in = move || {
             div()
-                .truncate()
-                .text_size(px(typography.body.size()))
-                .line_height(px(typography.body.line_height()))
-                .text_color(theme.text)
-                .child(title),
-        )
-        .children(preview.description.map(|blurb| {
-            div()
-                .line_clamp(2)
-                .text_size(px(typography.card.size()))
-                .line_height(px(typography.card.line_height()))
-                .text_color(theme.text_muted)
-                .child(blurb)
-        }))
-        .child(
-            div()
-                .mt_auto()
-                .pt(px(6.0))
+                .w_full()
+                .max_h(cap)
+                .aspect_ratio(CARD_COVER_RATIO)
                 .flex()
                 .items_center()
-                .gap(px(6.0))
-                .text_size(px(typography.card.size()))
-                .text_color(theme.text_muted)
-                .child(mark(CARD_ICON))
-                .child(div().truncate().child(label)),
-        );
-
-    let picture = corners(div(), form)
-        .bg(theme.surface)
-        .flex()
-        .items_center()
-        .justify_center()
-        .overflow_hidden()
-        .child(match preview.image {
-            Some(image) => corners(img(image).size_full().object_fit(ObjectFit::Cover), form)
-                .with_fallback(move || mark(CARD_COVER))
+                .justify_center()
+        };
+        let picture = corners(div(), form)
+            .bg(theme.surface)
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .child(match preview.image {
+                Some(image) if embed => corners(
+                    img(image).w_full().max_h(cap).object_fit(ObjectFit::Cover),
+                    form,
+                )
+                .with_loading(move || stand_in().into_any_element())
+                .with_fallback(move || {
+                    stand_in()
+                        .child(mark(CARD_COVER * scale))
+                        .into_any_element()
+                })
                 .into_any_element(),
-            None => mark(CARD_COVER),
-        });
+                Some(image) => corners(img(image).size_full().object_fit(ObjectFit::Cover), form)
+                    .with_fallback(move || {
+                        div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(mark(CARD_COVER * scale))
+                            .into_any_element()
+                    })
+                    .into_any_element(),
+                None => mark(CARD_COVER * scale),
+            });
 
-    let open = url.to_string();
-    let base = base.map(Path::to_path_buf);
-    let card = div()
-        .id(ElementId::named_usize("md-bookmark", ix))
-        .flex()
-        .w_full()
-        .overflow_hidden()
-        .rounded(px(Theme::button_radius()))
-        .border(px(CARD_BORDER))
-        .border_color(theme.border)
-        .bg(theme.surface_card)
-        .cursor(CursorStyle::PointingHand)
-        .hover(|el| el.bg(theme::over(theme.element_hover, theme.surface_card)))
-        .on_click(move |_, window, cx| {
-            crate::app::link::open(crate::Link::new(&open, base.as_deref()), window, cx)
-        });
+        let open = url.to_string();
+        let base = base.map(Path::to_path_buf);
+        let card = div()
+            .id(ElementId::named_usize("md-bookmark", ix))
+            .flex()
+            .w_full()
+            .overflow_hidden()
+            .rounded(px(Theme::button_radius()))
+            .border(px(CARD_BORDER))
+            .border_color(theme.border)
+            .bg(theme.surface_card)
+            .cursor(CursorStyle::PointingHand)
+            .hover(|el| el.bg(theme::over(theme.element_hover, theme.surface_card)))
+            .on_click(move |_, window, cx| {
+                crate::app::link::open(crate::Link::new(&open, base.as_deref()), window, cx)
+            });
 
-    if matches!(form, Form::Embed(_)) {
-        card.flex_col()
-            .child(picture.w_full().h(px(CARD_COVER_HEIGHT)))
-            .child(words.w_full())
-    } else {
-        card.h(px(CARD_HEIGHT))
-            .child(words.flex_1())
-            .child(picture.flex_none().w(px(CARD_IMAGE_WIDTH)).h_full())
+        if embed {
+            card.flex_col()
+                .when_some(height, |el, height| el.h(height))
+                .child(
+                    picture
+                        .w_full()
+                        .min_h_0()
+                        .map(|el| match (pictured, height) {
+                            (true, _) => el.flex_shrink(1.),
+                            (false, Some(_)) => el.flex_1(),
+                            (false, None) => el.h(px(CARD_COVER_HEIGHT * scale)),
+                        }),
+                )
+                .child(
+                    words
+                        .w_full()
+                        .when(height.is_some() && pictured, |el| el.flex_1())
+                        .when(!(height.is_some() && pictured), |el| el.flex_none()),
+                )
+        } else {
+            card.h(height.unwrap_or_else(|| px(CARD_HEIGHT * scale)))
+                .child(words.flex_1())
+                .child(picture.flex_none().w(px(CARD_IMAGE_WIDTH * scale)).h_full())
+        }
+        .into_any_element()
     }
-    .into_any_element()
 }
 
 /// The card's corners, on the panel that reaches them: a content mask is a
@@ -349,27 +487,4 @@ pub fn hover_bookmark(link: crate::Link<'_>, cx: &App) -> AnyElement {
         .w(px(MENTION_CARD_WIDTH))
         .child(card)
         .into_any_element()
-}
-
-/// A link's hover card: whatever [`crate::Links::hover`] answers.
-pub(super) struct HoverCard {
-    url: String,
-    base: Option<std::path::PathBuf>,
-}
-
-impl HoverCard {
-    pub(super) fn view(url: &str, base: Option<std::path::PathBuf>, cx: &mut App) -> gpui::AnyView {
-        cx.new(|_| Self {
-            url: url.to_string(),
-            base,
-        })
-        .into()
-    }
-}
-
-impl Render for HoverCard {
-    fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        let link = crate::Link::new(&self.url, self.base.as_deref());
-        div().children(crate::app::link::hover(link, window, cx))
-    }
 }
