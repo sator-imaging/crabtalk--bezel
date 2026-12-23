@@ -21,6 +21,9 @@ use crate::snap::{Axis, Guide};
 /// What the canvas is tuned by.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Options {
+    pub read_only: bool,
+    pub choose_connection_node: bool,
+    pub external_drops: bool,
     pub min_zoom: f32,
     pub max_zoom: f32,
     /// One chord's zoom.
@@ -55,6 +58,9 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            read_only: false,
+            choose_connection_node: false,
+            external_drops: false,
             min_zoom: 0.25,
             max_zoom: 4.0,
             zoom_step: 1.25,
@@ -90,12 +96,16 @@ pub struct Style {
     pub target_wash: f32,
     /// The accent wash inside a marquee.
     pub marquee_wash: f32,
-    /// Below this zoom a node paints as its box, its content unread.
-    pub far_zoom: f32,
     /// The closest grid dots come, in screen pixels; a denser grid skips rows.
     pub dot_spacing: f32,
     /// A grid dot, in screen pixels.
     pub dot: f32,
+    /// The space between a node and its name above it, in screen pixels at
+    /// the name's full size.
+    pub name_gap: f32,
+    /// The most canvas units one screen pixel of a name spans. Zoomed out
+    /// past it, a name and its gap shrink with the canvas.
+    pub name_most: f32,
 }
 
 impl Default for Style {
@@ -108,9 +118,10 @@ impl Default for Style {
             cut: 0.25,
             target_wash: 0.12,
             marquee_wash: 0.08,
-            far_zoom: 0.4,
             dot_spacing: 12.0,
             dot: 1.5,
+            name_gap: 4.0,
+            name_most: 3.5,
         }
     }
 }
@@ -167,8 +178,6 @@ pub struct Overlays {
     pub drop: Painter,
     /// A handle its kind declared.
     pub handle: Painter,
-    /// A node too far out for its content to be read.
-    pub placeholder: Painter,
     /// Behind every node, when the snap settles on a grid.
     pub grid: Grid,
     /// The lines a drag caught on.
@@ -181,7 +190,6 @@ impl Overlays {
             ring: Rc::new(ring),
             drop: Rc::new(drop_wash),
             handle: Rc::new(handle),
-            placeholder: Rc::new(placeholder),
             grid: Rc::new(grid),
             guides: Rc::new(guides),
         }
@@ -241,7 +249,7 @@ pub fn grid(frame: &Frame, step: i64, window: &mut Window, cx: &mut App) {
     if step <= 0 {
         return;
     }
-    let ink = Theme::of(cx).border;
+    let ink = Theme::of(cx).canvas_grid;
     let dot = frame.style.dot;
     let mut gap = step as f32 * frame.zoom;
     while gap < frame.style.dot_spacing {
@@ -282,16 +290,4 @@ pub fn guides(frame: &Frame, caught: &[Guide], window: &mut Window, cx: &mut App
 
 fn pt(at: Point<f32>) -> Point<Pixels> {
     point(px(at.x), px(at.y))
-}
-
-/// A plain box, for a node too small to read.
-pub fn placeholder(mark: &Mark, _: &mut Window, cx: &mut App) -> AnyElement {
-    let theme = Theme::of(cx);
-    div()
-        .size_full()
-        .rounded(px(RADIUS * mark.zoom))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.surface_card)
-        .into_any_element()
 }

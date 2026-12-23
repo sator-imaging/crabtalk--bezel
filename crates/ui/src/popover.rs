@@ -2,32 +2,17 @@
 //! animation, outside-click dismissal, and pure keyboard-navigation + search
 //! reducers shared by every picker and menu (feature-inventory §1.12 popovers).
 //!
-//! gpui pattern (examples/popover.rs at the pinned rev): the trigger element
-//! conditionally children a `deferred(anchored().child(content))` — deferred
-//! paints on a floating layer above everything, anchored positions it relative
-//! to the trigger (or an explicit point for context menus).
+//! The trigger element conditionally children a
+//! `deferred(anchored().child(content))`: deferred paints on a floating layer
+//! above everything, anchored positions it relative to the trigger (or an
+//! explicit point for context menus).
 //!
 //! Pure logic (wrap-around list navigation, ranked substring filtering, key
 //! classification) lives in free functions with unit tests; the elements only
 //! feed them measurements/events.
 
-mod anchor;
-mod modal;
-mod nav;
-mod parts;
-pub mod submenu;
-
-pub use anchor::*;
-pub use modal::*;
-pub use nav::*;
-pub use parts::*;
-pub use submenu::Chain;
-
 use crate::{icons, stack};
-use gpui::{
-    Anchor, AnyElement, ElementId, IntoElement, Pixels, Point, SharedString, div, prelude::*, px,
-};
-use icons::Icon;
+use gpui::{AnyElement, ElementId, IntoElement, Pixels, SharedString, div, prelude::*, px};
 use motion::{self as motion, AnimationExt as _, Fade, PULSE, Painter};
 use theme::{TextStyle, Theme, Typeset, ink};
 
@@ -37,6 +22,19 @@ const MODAL_LAYER: usize = 2;
 /// The deferred priority a menu and its submenus paint at: over a modal, so a
 /// menu opened inside one shows.
 const MENU_LAYER: usize = 3;
+
+mod anchor;
+mod modal;
+mod nav;
+mod parts;
+pub mod placement;
+pub mod submenu;
+
+pub use anchor::*;
+pub use modal::*;
+pub use nav::*;
+pub use parts::*;
+pub use submenu::Chain;
 
 // ---------------------------------------------------------------------------
 // Loadable — async slot state shared by pickers/settings pages
@@ -348,8 +346,9 @@ pub fn trigger_press_matching<V: 'static, T: 'static, E: gpui::InteractiveElemen
 
 /// The inner inset of a [`popover_card`], and so the amount [`menu_row`]'s
 /// corners come in by. Named because two things read it: the card's padding and
-/// its rows' radius. Change it and the rows follow.
-pub const MENU_PAD: f32 = 4.0;
+/// its rows' radius. Change it and the rows follow. An `NSMenu` keeps 5pt above
+/// its first item and below its last (macOS 26.6, 2026-12-21).
+pub const MENU_PAD: f32 = 5.0;
 
 /// The gap a floating layer keeps from the window edge once it has run out of
 /// room and is snapped back inside it.
@@ -360,8 +359,9 @@ pub(crate) const SNAP: f32 = 8.0;
 pub const MENU_ROW_INSET: f32 = 8.0;
 
 /// A [`menu_row`]'s padding above and below its line box. Named because a
-/// list that caps itself at a row count has to know how tall a row is.
-pub(crate) const MENU_ROW_PAD_Y: f32 = 6.0;
+/// list that caps itself at a row count has to know how tall a row is. An
+/// `NSMenu` item is 24pt over the 16pt body line (macOS 26.6, 2026-12-21).
+pub(crate) const MENU_ROW_PAD_Y: f32 = 4.0;
 
 /// How tall a one-line [`menu_row`] paints. Derived rather than stored: the
 /// two would drift, and it moves with the reader's text size.

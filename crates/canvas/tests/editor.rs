@@ -2,7 +2,7 @@
 //! in view, layouts and kinds, driven by its commands.
 
 use canvas::{
-    Canvas, CanvasEditor, CanvasEvent, Change, Item, Kinds,
+    Camera, Canvas, CanvasEditor, CanvasEvent, Change, Item, Kinds, Opening,
     kind::Kind,
     layout::{self, Arrow},
     mindmap,
@@ -143,6 +143,35 @@ fn fit_shows_everything() {
 }
 
 #[test]
+fn an_opening_waits_for_the_viewport() {
+    let mut editor = free(WIDE);
+    editor.open_with(Opening::Fit);
+    editor.frame();
+    assert_eq!(editor.camera(), None);
+    editor.set_viewport(size(800.0, 600.0));
+    editor.frame();
+    for id in ["a", "b", "c"] {
+        assert!(in_view(&editor, id), "{id} is out of view");
+    }
+}
+
+#[test]
+fn an_opening_camera_is_where_the_view_looks() {
+    let camera = Camera {
+        center: (1500.0, 600.0),
+        zoom: 0.5,
+    };
+    let mut editor = free(WIDE);
+    editor.set_viewport(size(800.0, 600.0));
+    editor.open_with(Opening::At(camera));
+    editor.frame();
+    assert_eq!(editor.camera(), Some(camera));
+    editor.set_viewport(size(1000.0, 600.0));
+    editor.frame();
+    assert_eq!(editor.camera().map(|seen| seen.zoom), Some(0.5));
+}
+
+#[test]
 fn zoom_to_selection_centres_it() {
     let mut editor = free(WIDE);
     editor.set_viewport(size(800.0, 600.0));
@@ -198,4 +227,28 @@ fn each_editor_makes_with_its_own_kinds() {
         assert_eq!(editor.canvas().node(&made).unwrap().width, width);
         assert_eq!(editor.selected(), Some(made.as_str()));
     }
+}
+
+#[test]
+fn select_all_keeps_canvas_order_on_a_large_board() {
+    let board = Canvas {
+        nodes: (0..5_000)
+            .map(|i| Node {
+                id: i.to_string(),
+                kind: "text".into(),
+                ..Node::default()
+            })
+            .collect(),
+        ..Canvas::default()
+    };
+    let mut editor = CanvasEditor::new(board, layout::FREE);
+    editor.select_all();
+    assert!(
+        editor.selected_nodes().into_iter().eq(editor
+            .canvas()
+            .nodes
+            .iter()
+            .map(|node| node.id.as_str()))
+    );
+    assert_eq!(editor.selected(), Some("4999"));
 }
