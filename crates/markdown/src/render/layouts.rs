@@ -1,6 +1,14 @@
 //! Hit-testing and caret geometry over the rows a frame painted.
 
 use super::*;
+use std::time::Duration;
+
+/// How fast a fence scrolls sideways under a selection held past its side: half
+/// the distance past the edge every 16ms, and no more than 48px in that time.
+const FENCE_SCROLL_TICK: Duration = Duration::from_millis(16);
+const FENCE_SCROLL_MAX: f32 = 48.0;
+/// The most time one step may travel for, however late it ran.
+const FENCE_SCROLL_LATE: Duration = Duration::from_millis(50);
 
 /// Where each block's text landed, recorded as it painted.
 ///
@@ -25,6 +33,8 @@ pub(super) struct Frames {
     /// full column and carries the caption, and a resize handle belongs on the
     /// edge of the picture itself.
     pictures: Vec<(usize, Bounds<Pixels>)>,
+    /// A fence that scrolls sideways, and its scroller.
+    fences: Vec<(usize, gpui::ScrollHandle)>,
     /// A painted block that can be resized: a painted fence, or a card
     /// [`crate::Form::Embed`] spells.
     painted: Vec<(usize, Bounds<Pixels>)>,
@@ -33,12 +43,26 @@ pub(super) struct Frames {
     checkboxes: Vec<(usize, Bounds<Pixels>)>,
     /// A table cell's box, padding included.
     cells: Vec<(usize, Part, Bounds<Pixels>)>,
+    /// Each table's sideways scroller.
+    tables: Vec<(usize, gpui::ScrollHandle)>,
     /// Kept across frames: [`Self::clear`] leaves it.
     heights: Heights,
     /// Kept across frames until the column has shown it.
     reveal: Option<Reveal>,
     /// Kept across frames: [`Self::clear`] leaves it.
     placed: Option<Placed>,
+    /// Each block as [`BlockLayouts::hashes`] last hashed it, and its hash.
+    /// Kept across frames: [`Self::clear`] leaves it.
+    hashes: Vec<(SharedBlock, u64)>,
+}
+
+impl Frames {
+    fn table_view(&self, ix: usize) -> Option<Bounds<Pixels>> {
+        self.tables
+            .iter()
+            .find(|(block, _)| *block == ix)
+            .map(|(_, scroll)| scroll.bounds())
+    }
 }
 
 /// Where the column put each of its items, built or not.
@@ -140,6 +164,43 @@ impl BlockLayouts {
                 f32::from(above.min(below)) as i64
             })
             .and_then(|row| cursor_in_row(&frames, row, point.x))
+    }
+
+    /// Scroll the fence a selection drag is held beside, when `pointer` is
+    /// level with it and past its left or right edge, for the time `since` the
+    /// last step. `None` is a drag's first step. Answers whether it moved; a
+    /// fence already at its end in that direction does not.
+    pub fn scroll_fence(&self, pointer: Point<Pixels>, since: Option<Duration>) -> bool {
+        let frames = self.0.borrow();
+        let Some(scroll) = frames
+            .fences
+            .iter()
+            .map(|(_, scroll)| scroll)
+            .find(|scroll| {
+                let bounds = scroll.bounds();
+                bounds.top() <= pointer.y && pointer.y < bounds.bottom()
+            })
+        else {
+            return false;
+        };
+        let bounds = scroll.bounds();
+        let past = if pointer.x < bounds.left() {
+            pointer.x - bounds.left()
+        } else if pointer.x > bounds.right() {
+            pointer.x - bounds.right()
+        } else {
+            return false;
+        };
+        let elapsed = since.map_or(FENCE_SCROLL_TICK, |since| since.min(FENCE_SCROLL_LATE));
+        let ticks = elapsed.as_secs_f32() / FENCE_SCROLL_TICK.as_secs_f32();
+        let step = (f32::from(past) / 2.0).clamp(-FENCE_SCROLL_MAX, FENCE_SCROLL_MAX) * ticks;
+        let offset = scroll.offset();
+        let x = (offset.x - px(step)).clamp(-scroll.max_offset().x, px(0.0));
+        if x == offset.x {
+            return false;
+        }
+        scroll.set_offset(point(x, offset.y));
+        true
     }
 
     /// Where a position painted last frame, on the row `affinity` names at a
@@ -356,6 +417,46 @@ impl BlockLayouts {
             .map(|(_, bounds)| *bounds)
     }
 
+    /// The part of the window table `ix` shows its cells in. Cells scrolled
+    /// out of it keep bounds outside it.
+    pub fn table_view(&self, ix: usize) -> Option<Bounds<Pixels>> {
+        self.0.borrow().table_view(ix)
+    }
+
+    /// Scroll a table sideways, by the least that shows the cell `at` is in,
+    /// or `at` itself where the cell is wider than the table's view. Answers
+    /// whether it moved.
+    pub fn scroll_to_cell(&self, at: Cursor) -> bool {
+        let Some(cell) = self.cell_bounds(at.block, at.part) else {
+            return false;
+        };
+        let caret = self.position(at, Affinity::Downstream);
+        let frames = self.0.borrow();
+        let Some((_, scroll)) = frames.tables.iter().find(|(ix, _)| *ix == at.block) else {
+            return false;
+        };
+        let view = scroll.bounds();
+        let (left, right) = match caret {
+            Some((caret, _)) if cell.size.width > view.size.width => (caret.x, caret.x),
+            _ => (cell.left(), cell.right()),
+        };
+        let offset = scroll.offset();
+        let by = if left < view.left() {
+            view.left() - left
+        } else if right > view.right() {
+            view.right() - right
+        } else {
+            return false;
+        };
+        let x = (offset.x + by).clamp(-scroll.max_offset().x, px(0.0));
+        // Cells land on device pixels, so an exact target can be missed.
+        if (x - offset.x).abs() < px(0.5) {
+            return false;
+        }
+        scroll.set_offset(point(x, offset.y));
+        true
+    }
+
     /// Where a table cell painted, padding included.
     pub fn cell_bounds(&self, ix: usize, part: Part) -> Option<Bounds<Pixels>> {
         self.0
@@ -368,11 +469,16 @@ impl BlockLayouts {
 
     /// The table cell under `point`: its block and part.
     pub fn cell_at(&self, point: Point<Pixels>) -> Option<(usize, Part)> {
-        self.0
-            .borrow()
+        let frames = self.0.borrow();
+        frames
             .cells
             .iter()
-            .find(|(_, _, bounds)| bounds.contains(&point))
+            .find(|(block, _, bounds)| {
+                bounds.contains(&point)
+                    && frames
+                        .table_view(*block)
+                        .is_none_or(|view| view.contains(&point))
+            })
             .map(|(block, part, _)| (*block, *part))
     }
 
@@ -441,6 +547,10 @@ impl BlockLayouts {
         self.0.borrow_mut().languages.push((ix, bounds));
     }
 
+    pub(super) fn record_fence(&self, ix: usize, scroll: gpui::ScrollHandle) {
+        self.0.borrow_mut().fences.push((ix, scroll));
+    }
+
     pub(super) fn record_picture(&self, ix: usize, bounds: Bounds<Pixels>) {
         self.0.borrow_mut().pictures.push((ix, bounds));
     }
@@ -451,6 +561,10 @@ impl BlockLayouts {
 
     pub(super) fn record_checkbox(&self, ix: usize, bounds: Bounds<Pixels>) {
         self.0.borrow_mut().checkboxes.push((ix, bounds));
+    }
+
+    pub(super) fn record_table(&self, ix: usize, scroll: gpui::ScrollHandle) {
+        self.0.borrow_mut().tables.push((ix, scroll));
     }
 
     pub(super) fn record_cell(&self, ix: usize, part: Part, bounds: Bounds<Pixels>) {
@@ -475,6 +589,30 @@ impl BlockLayouts {
             heights.by_index.resize(ix + 1, None);
         }
         heights.by_index[ix] = Some(height);
+    }
+
+    /// A hash of each of `blocks`, hashing again only a block that is not the
+    /// one hashed at its index last time.
+    pub(super) fn hashes(&self, blocks: &[SharedBlock]) -> Vec<u64> {
+        let held = &mut self.0.borrow_mut().hashes;
+        held.truncate(blocks.len());
+        blocks
+            .iter()
+            .enumerate()
+            .map(|(ix, block)| match held.get(ix) {
+                Some((was, hash)) if was.ptr_eq(block) => *hash,
+                _ => {
+                    let mut hasher = DefaultHasher::new();
+                    block.hash(&mut hasher);
+                    let hash = hasher.finish();
+                    match held.get_mut(ix) {
+                        Some(slot) => *slot = (block.clone(), hash),
+                        None => held.push((block.clone(), hash)),
+                    }
+                    hash
+                }
+            })
+            .collect()
     }
 
     /// Drops the heights of blocks no longer in the document once they
@@ -537,10 +675,12 @@ impl BlockLayouts {
         frames.rows.clear();
         frames.blocks.clear();
         frames.languages.clear();
+        frames.fences.clear();
         frames.pictures.clear();
         frames.painted.clear();
         frames.checkboxes.clear();
         frames.cells.clear();
+        frames.tables.clear();
     }
 }
 

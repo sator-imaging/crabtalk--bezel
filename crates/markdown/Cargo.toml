@@ -7,7 +7,6 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
@@ -28,13 +27,17 @@ gpui = [
     "dep:gpui",
     "dep:theme",
     "dep:ui",
+    "dep:web-time",
+]
+# A ```mermaid fence painted as its diagram.
+mermaid = [
+    "gpui",
+    "dep:mermaid",
     "dep:usvg",
     "dep:resvg",
     "dep:image",
     "dep:rustybuzz",
 ]
-# A ```mermaid fence painted as its diagram.
-mermaid = ["gpui", "dep:mermaid"]
 
 [dependencies]
 gpui_shared_string.workspace = true
@@ -48,6 +51,7 @@ usvg = { workspace = true, optional = true }
 resvg = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 rustybuzz = { workspace = true, optional = true }
+web-time = { workspace = true, optional = true }
 
 [dev-dependencies]
 # `TestAppContext` — a window and a text layout without a display, which is

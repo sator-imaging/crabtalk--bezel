@@ -9,7 +9,7 @@ use gallery::{
     ToggleFullScreen,
 };
 use gpui::{
-    App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions,
+    App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, TaskExt as _, TitlebarOptions,
     WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions, point, px, size,
 };
 use theme::{Theme, appearance};
@@ -17,10 +17,9 @@ use theme::{Theme, appearance};
 fn main() {
     let section = std::env::args().nth(1);
     gpui_platform::application().run(move |cx: &mut App| {
-        if let Err(err) = ui::register_fonts(cx) {
+        if let Err(err) = ui::init(appearance::AppearanceMode::System, cx) {
             eprintln!("FONT REGISTRATION FAILED: {err:?}");
         }
-        appearance::init(appearance::AppearanceMode::System, cx);
         gallery::init(cx);
         cx.bind_keys([
             // The chords zed's own keymap carries for these two.
@@ -68,8 +67,10 @@ fn main() {
                 },
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 appearance::observe_window(window, cx).detach();
+                // The Automation page reads the window's controls.
+                window.request_a11y_tree(true);
                 // `gallery editor` opens on that page — the native half of
                 // the website's `?s=`, and the shortest way to look at the
                 // one screen you are working on.
@@ -84,7 +85,7 @@ fn main() {
                 gallery
             },
         )
-        .unwrap();
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }

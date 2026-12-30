@@ -1,10 +1,8 @@
 //! Who colors a fenced block.
 //!
-//! `markdown` names no highlighter. The one this crate would otherwise reach
-//! for is tree-sitter, whose C cannot be built for `wasm32-unknown-unknown` —
-//! there is no libc to compile it against — so a web build would carry a
-//! dependency it can never link. Installed once at boot like the theme
-//! palette, and read at paint.
+//! `markdown` names no highlighter; the app installs one once at boot, like
+//! the theme palette, and it is read at paint. tree-sitter's C does not build
+//! for `wasm32-unknown-unknown`.
 
 use std::ops::Range;
 
@@ -12,6 +10,7 @@ use gpui::{App, Global, SharedString};
 use theme::HighlightKind;
 
 /// Spans over `code`, in bytes. `None` for a language the caller cannot color.
+/// Called on the thread that paints and on background ones.
 pub type Highlighter = fn(language: &str, code: &str) -> Option<Vec<(Range<usize>, HighlightKind)>>;
 
 struct Installed {
@@ -63,12 +62,4 @@ pub(crate) fn languages(cx: &App) -> &[SharedString] {
 pub(crate) fn installed(cx: &App) -> Option<Highlighter> {
     cx.try_global::<Installed>()
         .map(|installed| installed.highlighter)
-}
-
-pub(crate) fn spans(
-    cx: &App,
-    language: Option<&str>,
-    code: &str,
-) -> Option<Vec<(Range<usize>, HighlightKind)>> {
-    (cx.try_global::<Installed>()?.highlighter)(language?, code)
 }

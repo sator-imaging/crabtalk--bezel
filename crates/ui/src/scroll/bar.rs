@@ -91,6 +91,60 @@ pub(super) fn track(id: &SharedString, place: Place, axis: Axis) -> Stateful<Div
     }
 }
 
+/// A bar's thumb, covering `range` along `axis` from the track's start and
+/// standing `inner` in from the track's outer side.
+pub(crate) fn thumb_element(
+    axis: Axis,
+    range: Range<Pixels>,
+    inner: Pixels,
+    dragging: bool,
+) -> Stateful<Div> {
+    let el = div()
+        .id("thumb")
+        .absolute()
+        .rounded_full()
+        .bg(if dragging { ink(0.38) } else { ink(0.2) })
+        .hover(|s| s.bg(ink(0.32)));
+    match axis {
+        Axis::Vertical => el
+            .top(range.start)
+            .h(range.end - range.start)
+            .right(inner)
+            .w(px(THUMB)),
+        Axis::Horizontal => el
+            .left(range.start)
+            .w(range.end - range.start)
+            .bottom(inner)
+            .h(px(THUMB)),
+    }
+}
+
+/// `thumb` fading out over [`TRANSIENT_IDLE`], held up while `held` answers
+/// true. A new `generation` restarts the fade: `AnimationElement` pins its
+/// clock to the id it first laid out with. Progress 1 hides the thumb, which
+/// takes it out of the hit test, and requests no further frame.
+pub(crate) fn fade(
+    thumb: Stateful<Div>,
+    generation: u64,
+    held: impl Fn() -> bool + 'static,
+) -> gpui::AnyElement {
+    thumb
+        .with_animation(
+            ("fade", generation),
+            Animation::new(TRANSIENT_IDLE),
+            move |el, p| {
+                if held() {
+                    el
+                } else if p < 1.0 {
+                    el.opacity(1.0 - p)
+                } else {
+                    el.hidden()
+                }
+            },
+        )
+        .into_any_element()
+}
+
 /// Where the thumb sits in a track of `viewport` length, as a range from the
 /// track's start — or `None` when there is nothing to scroll.
 ///
@@ -143,11 +197,45 @@ pub fn offset_for_thumb(top: Pixels, viewport: Pixels, max_offset: Pixels, size:
     -(max_offset * (top / travel).clamp(0.0, 1.0))
 }
 
-/// The drag payload. Carries the bar's id because, unlike a split, an app has
-/// several of these on screen at once and `on_drag_move` filters by type alone
-/// — without the id every bar in the window would answer one thumb's gesture.
-#[derive(Clone)]
-pub struct ScrollbarDrag(pub SharedString);
+/// Follows the pointer for a bar while `held` answers true: `moved` takes each
+/// position with the bounds this is laid out in, and `released` ends the drag.
+///
+/// Window-wide, because a drag leaves the strip and a release can land
+/// anywhere. gpui's own drag (`on_drag`) redraws the whole window, cached views
+/// included, on every move.
+pub(crate) fn follow_thumb(
+    held: impl Fn() -> bool + 'static,
+    moved: impl Fn(gpui::Point<Pixels>, gpui::Bounds<Pixels>, &mut App) + 'static,
+    released: impl Fn(&mut App) + 'static,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            if held() {
+                window.set_window_cursor_style(gpui::CursorStyle::Arrow);
+            }
+            let (held, released) = (Rc::new(held), Rc::new(released));
+            let (up_held, up) = (held.clone(), released.clone());
+            window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                if phase != gpui::DispatchPhase::Capture || !held() {
+                    return;
+                }
+                // A release outside the window may never be sent.
+                match event.dragging() {
+                    true => moved(event.position, bounds, cx),
+                    false => released(cx),
+                }
+            });
+            window.on_mouse_event(move |event: &gpui::MouseUpEvent, _, _, cx| {
+                if event.button == MouseButton::Left && up_held() {
+                    up(cx);
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
 
 /// Where in the thumb a drag was grabbed.
 ///
@@ -171,6 +259,57 @@ impl ScrollbarState {
         }
     }
 
+    fn vertical(
+        &self,
+        id: &SharedString,
+        handle: &Scroller,
+        place: Place,
+    ) -> Option<(Stateful<Div>, Stateful<Div>, gpui::AnyElement)> {
+        let end_inset = place.end;
+        let viewport = handle.bounds().size.height;
+        let range = thumb_in_track(
+            viewport,
+            handle.max_offset().y,
+            handle.offset().y,
+            viewport - 2. * BAR_INSET - end_inset,
+        )?;
+        let (held_state, drag_state, release_state) = (self.clone(), self.clone(), self.clone());
+        let drag_handle = handle.clone();
+        let track = track(id, place, Axis::Vertical).child(follow_thumb(
+            move || held_state.dragging(),
+            move |position, bounds, cx| {
+                drag_state.drag(&drag_handle, position.y - bounds.top(), end_inset, cx);
+            },
+            move |cx| {
+                release_state.grab.set(None);
+                release_state.painter.notify(cx);
+            },
+        ));
+
+        let debug_id = id.clone();
+        let press_state = self.clone();
+        let press_handle = handle.clone();
+        let thumb = thumb_element(Axis::Vertical, range, place.inner(), self.dragging())
+            .debug_selector(move || format!("{debug_id}-thumb"))
+            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                press_state.begin(&press_handle, event, end_inset);
+                press_state.painter.notify(cx);
+            });
+
+        let settle = canvas(
+            move |bounds, window, _| {
+                if (bounds.size.height + 2. * BAR_INSET + end_inset - viewport).abs() > px(0.5) {
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+        .into_any_element();
+        Some((track, thumb, settle))
+    }
+
     fn begin(&self, handle: &Scroller, event: &gpui::MouseDownEvent, end_inset: Pixels) {
         let viewport = handle.bounds().size.height;
         if let Some(range) = thumb_in_track(
@@ -191,21 +330,12 @@ impl ScrollbarState {
         self.grab.get().is_some()
     }
 
-    /// One drag move of the thumb: filter the gesture to this bar's track, then
-    /// translate the pointer into a scroll offset.
-    fn drag(
-        &self,
-        track_id: &SharedString,
-        handle: &Scroller,
-        event: &DragMoveEvent<ScrollbarDrag>,
-        end_inset: Pixels,
-        cx: &mut App,
-    ) {
-        // Another bar's thumb: `on_drag_move` filters by payload type, and
-        // every bar in the window shares this one.
-        if event.drag(cx).0 != *track_id {
+    /// Scroll to where a drag has taken the thumb, `pointer` being its place
+    /// down the track.
+    fn drag(&self, handle: &Scroller, pointer: Pixels, end_inset: Pixels, cx: &mut App) {
+        let Some(grab) = self.grab.get() else {
             return;
-        }
+        };
         let viewport = handle.bounds().size.height;
         let max_offset = handle.max_offset().y;
         let Some(range) = thumb_in_track(
@@ -217,17 +347,6 @@ impl ScrollbarState {
             return;
         };
         let size = range.end - range.start;
-        let pointer = event.event.position.y - event.bounds.top();
-        // First move of this drag: the offset has not shifted yet, so the
-        // thumb is still where the press landed on it and the grab is
-        // simply the difference. Held for the rest of the gesture — read it
-        // again later and it would answer "wherever the pointer is now",
-        // which is a thumb that never moves.
-        let grab = self.grab.get().unwrap_or_else(|| {
-            let grab = (pointer - range.start).clamp(px(0.0), size);
-            self.grab.set(Some(grab));
-            grab
-        });
         let offset = offset_for_thumb(
             pointer - grab,
             viewport - 2. * BAR_INSET - end_inset,
@@ -299,75 +418,10 @@ pub(super) fn scrollbar_placed(
     state: &ScrollbarState,
     place: Place,
 ) -> gpui::AnyElement {
-    let end_inset = place.end;
-    let viewport = handle.bounds().size.height;
-    let max_offset = handle.max_offset().y;
-    let Some(range) = thumb_in_track(
-        viewport,
-        max_offset,
-        handle.offset().y,
-        viewport - 2. * BAR_INSET - end_inset,
-    ) else {
-        return Empty.into_any_element();
-    };
-    let size = range.end - range.start;
-    let dragging = state.dragging();
-
-    let track_id = id.clone();
-    let drag_handle = handle.clone();
-    let drag_state = state.clone();
-    let release_state = state.clone();
-    let press_state = state.clone();
-    let press_handle = handle.clone();
-    let released = move |_: &gpui::MouseUpEvent, _: &mut Window, _: &mut App| {
-        release_state.grab.set(None);
-    };
-
-    let thumb_debug_id = id.clone();
-    track(&id, place, Axis::Vertical)
-        .on_drag_move(move |event, _, cx| {
-            drag_state.drag(&track_id, &drag_handle, event, end_inset, cx);
-        })
-        // Both, because a release can land anywhere on screen; a grab left set
-        // would make the next press continue the last gesture.
-        .on_mouse_up(MouseButton::Left, released.clone())
-        .on_mouse_up_out(MouseButton::Left, released)
-        .child(
-            div()
-                .debug_selector(move || format!("{thumb_debug_id}-thumb"))
-                .id(SharedString::from(format!("{id}-thumb")))
-                .absolute()
-                .top(range.start)
-                .h(size)
-                .right(place.inner())
-                .w(px(THUMB))
-                .rounded_full()
-                .bg(if dragging { ink(0.38) } else { ink(0.2) })
-                .hover(|s| s.bg(ink(0.32)))
-                .on_mouse_down(MouseButton::Left, move |event, _, cx| {
-                    press_state.begin(&press_handle, event, end_inset);
-                    press_state.painter.notify(cx);
-                })
-                .on_drag(ScrollbarDrag(id.clone()), |_, _, _, cx| cx.new(|_| Empty)),
-        )
-        .child(
-            canvas(
-                move |bounds, window, _| {
-                    // Laid out taller or shorter than the geometry above was
-                    // computed from: that geometry came from last frame's
-                    // handle. Ask for the frame that will paint it right.
-                    // Self-limiting — once they agree, nothing is requested.
-                    if (bounds.size.height + 2. * BAR_INSET + end_inset - viewport).abs() > px(0.5)
-                    {
-                        window.request_animation_frame();
-                    }
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .size_full(),
-        )
-        .into_any_element()
+    match state.vertical(&id, handle, place) {
+        Some((track, thumb, settle)) => track.child(thumb).child(settle).into_any_element(),
+        None => Empty.into_any_element(),
+    }
 }
 
 /// Whether `room` beside the content is enough for a rail to paint in. A
@@ -415,7 +469,7 @@ pub fn rail(
         .children((0..count).map(|ix| {
             let handle = handle.clone();
             div()
-                .id(SharedString::from(format!("{id}-{ix}")))
+                .id((id.clone(), ix))
                 .w(px(MARK))
                 .h(px(MARK_THICK))
                 .rounded_full()
@@ -434,8 +488,8 @@ pub fn rail(
 // Transient — the same bar, only while the content moves
 // ---------------------------------------------------------------------------
 
-/// How long the thumb stays after the last scroll before fading — the idle
-/// window *is* the fade, because the fork's `Animation` has no delay.
+/// How long the thumb stays after the last scroll before fading. gpui's
+/// `Animation` has no delay; the idle window is the fade.
 pub const TRANSIENT_IDLE: Duration = Duration::from_millis(1000);
 
 /// The show-and-fade state behind [`transient`]: the last frame's scroll
@@ -487,19 +541,10 @@ pub(super) fn transient_placed(
     reduce_motion: bool,
     place: Place,
 ) -> gpui::AnyElement {
-    let end_inset = place.end;
-    let viewport = handle.bounds().size.height;
-    let max_offset = handle.max_offset().y;
-    let Some(range) = thumb_in_track(
-        viewport,
-        max_offset,
-        handle.offset().y,
-        viewport - 2. * BAR_INSET - end_inset,
-    ) else {
+    let Some((track, thumb, settle)) = state.bar.vertical(&id, handle, place) else {
         return Empty.into_any_element();
     };
-    let size = range.end - range.start;
-
+    let max_offset = handle.max_offset().y;
     // Any change in the scroll state is activity: bump the generation so the
     // fade restarts under a fresh animation id. The half-pixel slack keeps a
     // sub-pixel layout jitter from re-showing a settled bar.
@@ -511,105 +556,27 @@ pub(super) fn transient_placed(
         state.cell.set(cell);
     }
     let generation = cell.2;
-    let dragging = state.bar.dragging();
-
-    let track_id = id.clone();
-    let drag_handle = handle.clone();
-    let drag_state = state.clone();
-    let release_state = state.clone();
-    let press_state = state.clone();
-    let press_handle = handle.clone();
-    let released = move |_: &gpui::MouseUpEvent, _: &mut Window, _: &mut App| {
-        release_state.bar.grab.set(None);
+    let track = if reduce_motion {
+        track
+    } else {
+        let hover_state = state.clone();
+        let hover_painter = state.bar.painter;
+        hover_track(track, state.hover.clone(), move |_, cx| {
+            let mut cell = hover_state.cell.get();
+            cell.2 += 1;
+            hover_state.cell.set(cell);
+            hover_painter.notify(cx);
+        })
     };
-
-    let thumb_debug_id = id.clone();
-    let track = track(&id, place, Axis::Vertical)
-        .on_drag_move(move |event, _, cx| {
-            drag_state
-                .bar
-                .drag(&track_id, &drag_handle, event, end_inset, cx);
-        })
-        // Both, because a release can land anywhere on screen; a grab left set
-        // would make the next press continue the last gesture.
-        .on_mouse_up(MouseButton::Left, released.clone())
-        .on_mouse_up_out(MouseButton::Left, released)
-        .map(|track| {
-            if reduce_motion {
-                track
-            } else {
-                // The thumb's stand-in at rest: hovering the strip raises it,
-                // and leaving starts its fade.
-                let hover_state = state.clone();
-                let hover_painter = state.bar.painter;
-                hover_track(track, state.hover.clone(), move |_, cx| {
-                    let mut cell = hover_state.cell.get();
-                    cell.2 += 1;
-                    hover_state.cell.set(cell);
-                    hover_painter.notify(cx);
-                })
-            }
-        });
-
-    let thumb = div()
-        .debug_selector(move || format!("{thumb_debug_id}-thumb"))
-        .id(SharedString::from(format!("{id}-thumb")))
-        .absolute()
-        .top(range.start)
-        .h(size)
-        .right(place.inner())
-        .w(px(THUMB))
-        .rounded_full()
-        .bg(if dragging { ink(0.38) } else { ink(0.2) })
-        .hover(|s| s.bg(ink(0.32)))
-        .on_mouse_down(MouseButton::Left, move |event, _, cx| {
-            press_state.bar.begin(&press_handle, event, end_inset);
-            press_state.bar.painter.notify(cx);
-        })
-        .on_drag(ScrollbarDrag(id.clone()), |_, _, _, cx| cx.new(|_| Empty));
 
     let thumb: gpui::AnyElement = if reduce_motion {
         thumb.into_any_element()
     } else {
-        // The thumb's presence is the animation: progress 0 is fully up, and
-        // progress 1 — a full idle window later — is hidden, so no frame is
-        // requested once the fade completes.
-        let anim = state.clone();
-        thumb
-            .with_animation(
-                ElementId::from(format!("{id}-fade-{generation}")),
-                Animation::new(TRANSIENT_IDLE),
-                move |el, p| {
-                    if anim.hover.get().held() || anim.bar.dragging() {
-                        el
-                    } else if p < 1.0 {
-                        el.opacity(1.0 - p)
-                    } else {
-                        el.hidden()
-                    }
-                },
-            )
-            .into_any_element()
+        let held = state.clone();
+        fade(thumb, generation, move || {
+            held.hover.get().held() || held.bar.dragging()
+        })
     };
 
-    track
-        .child(thumb)
-        .child(
-            canvas(
-                move |bounds, window, _| {
-                    // Laid out taller or shorter than the geometry above was
-                    // computed from: that geometry came from last frame's
-                    // handle. Ask for the frame that will paint it right.
-                    // Self-limiting — once they agree, nothing is requested.
-                    if (bounds.size.height + 2. * BAR_INSET + end_inset - viewport).abs() > px(0.5)
-                    {
-                        window.request_animation_frame();
-                    }
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .size_full(),
-        )
-        .into_any_element()
+    track.child(thumb).child(settle).into_any_element()
 }
