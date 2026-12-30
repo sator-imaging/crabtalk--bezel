@@ -13,7 +13,7 @@
 use canvas::{
     Canvas, CanvasView, Change, Kinds, Snap, change,
     drag::{self, DragHandler},
-    kind::{self, Chrome, Field, Kind, Look},
+    kind::{self, Content, Field, Kind, Look},
     layout::{self, Layout},
     mindmap,
     model::Node,
@@ -26,7 +26,7 @@ use motion::{Fade, Painter};
 use theme::{TextStyle, Theme, Typeset};
 use ui::{
     scroll::{self, Axes},
-    tooltip::Tooltip,
+    tooltip::{Tooltip, TooltipExt as _},
     widgets::{ButtonStyle, Buttons},
 };
 
@@ -76,9 +76,9 @@ fn set_title(node: &mut Node, title: String) {
     node.extra.insert("title".into(), title.into());
 }
 
-fn session(node: &Node, look: Look, _: &mut Window, cx: &mut App) -> AnyElement {
+fn session(node: &Node, look: Look, window: &mut Window, cx: &mut App) -> AnyElement {
     let theme = Theme::of(cx);
-    let zoom = look.zoom;
+    let zoom = look.card.zoom;
     let turns = node
         .extra
         .get("turns")
@@ -91,7 +91,7 @@ fn session(node: &Node, look: Look, _: &mut Window, cx: &mut App) -> AnyElement 
             .child(title(node))
             .into_any_element()
     });
-    kind::chrome(Chrome::Card, node, zoom, cx)
+    let content = div()
         .child(title)
         .child(
             div()
@@ -99,7 +99,9 @@ fn session(node: &Node, look: Look, _: &mut Window, cx: &mut App) -> AnyElement 
                 .text_color(theme.text_muted)
                 .child(format!("Session · {turns} turns")),
         )
-        .into_any_element()
+        .into_any_element();
+    look.card
+        .render(node, None, Content::Flow(content), window, cx)
 }
 
 /// What dropping a node does, as the toolbar offers it.
@@ -310,7 +312,7 @@ impl CanvasDemo {
             .control_group()
             .child(
                 button("note", icons::glyph::StickyNote)
-                    .tooltip(tip("Add a note — under the selection, or in the middle"))
+                    .with_tooltip(tip("Add a note — under the selection, or in the middle"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.add(false, cx);
                         this.refocus(window, cx);
@@ -318,7 +320,7 @@ impl CanvasDemo {
             )
             .child(
                 button("session", icons::glyph::MessageSquare)
-                    .tooltip(tip("Add a session — under the selection, or in the middle"))
+                    .with_tooltip(tip("Add a session — under the selection, or in the middle"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.add(true, cx);
                         this.refocus(window, cx);
@@ -327,7 +329,7 @@ impl CanvasDemo {
             .child(
                 button("remove", icons::glyph::Trash)
                     .when(!removable, |button| button.opacity(0.4))
-                    .tooltip(chord(
+                    .with_tooltip(chord(
                         "Remove the selection",
                         Box::new(canvas::keys::Remove),
                     ))
@@ -346,7 +348,7 @@ impl CanvasDemo {
             .child(
                 button("undo", icons::glyph::Undo2)
                     .when(!can_undo, |button| button.opacity(0.4))
-                    .tooltip(chord("Undo", Box::new(canvas::keys::Undo)))
+                    .with_tooltip(chord("Undo", Box::new(canvas::keys::Undo)))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.view.update(cx, |view, cx| {
                             view.update_editor(cx, |editor| editor.undo())
@@ -357,7 +359,7 @@ impl CanvasDemo {
             .child(
                 button("redo", icons::glyph::Redo2)
                     .when(!can_redo, |button| button.opacity(0.4))
-                    .tooltip(chord("Redo", Box::new(canvas::keys::Redo)))
+                    .with_tooltip(chord("Redo", Box::new(canvas::keys::Redo)))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.view.update(cx, |view, cx| {
                             view.update_editor(cx, |editor| editor.redo())
@@ -371,7 +373,7 @@ impl CanvasDemo {
                 .control_group()
                 .children(DragMode::ALL.map(|(mode, key, glyph, text)| {
                     lit(button(key, glyph), self.drag == mode)
-                        .tooltip(tip(text))
+                        .with_tooltip(tip(text))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.drag = mode;
                             this.view.update(cx, |view, cx| {
@@ -387,7 +389,7 @@ impl CanvasDemo {
                 .control_group()
                 .children(LayoutMode::ALL.map(|(mode, key, glyph, text)| {
                     lit(button(key, glyph), self.layout == mode)
-                        .tooltip(tip(text))
+                        .with_tooltip(tip(text))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.layout = mode;
                             this.view.update(cx, |view, cx| {
@@ -400,7 +402,7 @@ impl CanvasDemo {
 
         let snapping = theme.control_group().child(
             lit(button("snap", icons::glyph::Grip), self.snap)
-                .tooltip(tip(
+                .with_tooltip(tip(
                     "Snap — to a grid of 20, and to the lines other nodes share",
                 ))
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -424,7 +426,7 @@ impl CanvasDemo {
             .control_group()
             .child(
                 button("zoom-out", icons::glyph::ZoomOut)
-                    .tooltip(chord("Zoom out", Box::new(canvas::keys::ZoomOut)))
+                    .with_tooltip(chord("Zoom out", Box::new(canvas::keys::ZoomOut)))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.view.update(cx, |view, cx| {
                             view.update_editor(cx, |editor| editor.zoom_out())
@@ -444,7 +446,7 @@ impl CanvasDemo {
             )
             .child(
                 button("zoom-in", icons::glyph::ZoomIn)
-                    .tooltip(chord("Zoom in", Box::new(canvas::keys::ZoomIn)))
+                    .with_tooltip(chord("Zoom in", Box::new(canvas::keys::ZoomIn)))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.view.update(cx, |view, cx| {
                             view.update_editor(cx, |editor| editor.zoom_in())
@@ -454,7 +456,7 @@ impl CanvasDemo {
             )
             .child(
                 button("fit", icons::glyph::Scan)
-                    .tooltip(chord("Fit the whole document", Box::new(canvas::keys::Fit)))
+                    .with_tooltip(chord("Fit the whole document", Box::new(canvas::keys::Fit)))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.view
                             .update(cx, |view, cx| view.update_editor(cx, |editor| editor.fit()));
@@ -567,6 +569,7 @@ mod tests {
         cx.update(|cx| {
             ui::register_fonts(cx).ok();
             theme::Theme::install(theme::Appearance::Dark, cx);
+            ui::init_components(cx);
             crate::init(cx);
         });
         let window = cx.add_window(|_, cx| Gallery::showing("canvas", cx));

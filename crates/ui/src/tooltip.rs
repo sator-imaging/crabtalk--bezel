@@ -1,25 +1,38 @@
 //! [`Tooltip`] — the small hover label.
 //!
-//! An entity rather than a function because gpui's `.tooltip(..)` takes a
-//! builder returning an `AnyView`: the tooltip is mounted in its own layer,
-//! after the hover delay, so it cannot be an inline element.
-//!
-//! The delay is gpui's; `.tooltip_show_delay(..)` on the element changes it.
+//! Mount with [`TooltipExt::with_tooltip`]. Set the delay on the trigger
+//! with `.tooltip_show_delay(..)`.
 //!
 //! ```ignore
-//! use ui::tooltip::Tooltip;
+//! use ui::tooltip::{Tooltip, TooltipExt as _};
 //!
 //! div()
 //!     .id("copy")
-//!     .tooltip(|window, cx| Tooltip::text("Copy path", window, cx))
+//!     .with_tooltip(|window, cx| Tooltip::text("Copy path", window, cx))
 //!     .child("⌘C")
 //! ```
 
-use gpui::{Action, AnyView, App, Context, IntoElement, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    Action, AnyView, App, Context, InteractiveText, IntoElement, SharedString,
+    StatefulInteractiveElement, Window, div, prelude::*, px,
+};
 
 use theme::{TextStyle, Theme, Typeset};
 
-use crate::{keys, popover, surface::Surfaced as _};
+use crate::{floating::HoverLayer, keys, popover, surface};
+
+pub trait TooltipExt: StatefulInteractiveElement + Sized {
+    /// Mount a tooltip on this trigger. The tooltip blocks the mouse beneath it.
+    #[allow(clippy::disallowed_methods)]
+    fn with_tooltip(self, build: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
+        self.tooltip(move |window, cx| {
+            let content = build(window, cx);
+            HoverLayer::with_view(content, cx)
+        })
+    }
+}
+
+impl<E: StatefulInteractiveElement> TooltipExt for E {}
 
 pub struct Tooltip {
     text: SharedString,
@@ -28,7 +41,19 @@ pub struct Tooltip {
 }
 
 impl Tooltip {
-    /// A plain text tooltip, built for `.tooltip(..)`.
+    /// Mount a tooltip for the character at the hovered byte index.
+    #[allow(clippy::disallowed_methods)]
+    pub fn attach_text(
+        trigger: InteractiveText,
+        build: impl Fn(usize, &mut Window, &mut App) -> Option<AnyView> + 'static,
+    ) -> InteractiveText {
+        trigger.tooltip(move |index, window, cx| {
+            let content = build(index, window, cx)?;
+            Some(HoverLayer::with_view(content, cx))
+        })
+    }
+
+    /// A plain text tooltip.
     pub fn text(text: impl Into<SharedString>, _window: &mut Window, cx: &mut App) -> AnyView {
         let text = text.into();
         cx.new(|_| Self {
@@ -69,7 +94,7 @@ impl Tooltip {
         cx: &mut App,
     ) -> AnyView {
         let text = text.into();
-        let keystroke = keys::shortcut(action, window);
+        let keystroke = keys::shortcut(action, window, cx);
         cx.new(|_| Self { text, keystroke }).into()
     }
 
@@ -83,42 +108,46 @@ impl Tooltip {
         cx: &mut App,
     ) -> AnyView {
         let text = text.into();
-        let keystroke = keys::shortcut_in(action, context, window);
+        let keystroke = keys::shortcut_in(action, context, window, cx);
         cx.new(|_| Self { text, keystroke }).into()
     }
 }
 
 impl Tooltip {
-    /// The card a tooltip paints, for a hover drawn inside another view
-    /// rather than mounted by `.tooltip(..)`.
+    /// The card a tooltip paints, for use inside another view.
     pub fn card(
         text: impl Into<SharedString>,
         keystroke: Option<SharedString>,
         cx: &App,
     ) -> gpui::AnyElement {
-        let theme = Theme::of(cx).clone();
-        // Tooltips are small and frequent, so this is a tighter card than
-        // `popover_card`: less padding, no menu rhythm.
-        popover::popover_card(&theme)
-            .px(px(8.0))
-            .py(px(5.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(Theme::SPACE))
-            .text_style(TextStyle::Callout)
-            .text_color(theme.text)
-            .child(text.into())
-            .when_some(keystroke, |card, keystroke| {
-                card.child(
-                    div()
-                        .text_style(TextStyle::Subheadline)
-                        .text_color(theme.text_faint)
-                        .child(keystroke),
-                )
-            })
-            .surface(&theme, theme.popover_surface)
-            .into_any_element()
+        let text = text.into();
+        surface::of(
+            "tooltip",
+            Theme::of(cx).popover_surface,
+            move |theme, _, _| {
+                // Tooltips are small and frequent, so this is a tighter card than
+                // `popover_card`: less padding, no menu rhythm.
+                popover::popover_card(theme)
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(Theme::SPACE))
+                    .text_style(TextStyle::Callout)
+                    .text_color(theme.text)
+                    .child(text)
+                    .when_some(keystroke, |card, keystroke| {
+                        card.child(
+                            div()
+                                .text_style(TextStyle::Subheadline)
+                                .text_color(theme.text_faint)
+                                .child(keystroke),
+                        )
+                    })
+            },
+        )
+        .into_any_element()
     }
 }
 

@@ -30,8 +30,7 @@
 //!     .child(focus::focusable(&theme, &self.ok_focus, popover::button(&theme, "OK", "ok")))
 //! ```
 
-use gpui::{App, Div, FocusHandle, KeyBinding, Window, actions, prelude::*};
-
+use gpui::{App, Div, FocusHandle, InteractiveElement, KeyBinding, Window, actions, prelude::*};
 use theme::Theme;
 
 actions!(
@@ -73,19 +72,15 @@ pub fn init(cx: &mut App) {
 /// take it — see [`crate::keys`] for layering over it or taking a chord
 /// away.
 ///
-/// `tab` and `shift-tab`, global rather than scoped to a context: traversal is a property of the window, not
-/// of whatever happens to be focused.
+/// `tab` and `shift-tab` are global, scoped to no context.
 ///
-/// Nothing in this crate claims `tab` for itself, deliberately. A multi-line
-/// field could reasonably insert one, but trapping `tab` inside a text box is
-/// the classic way to make a form impossible to leave by keyboard. A surface
-/// where the key is structural says so with [`CLAIMS_TAB`] instead.
+/// Nothing in this crate claims `tab` for itself, multi-line fields included.
+/// A surface that does claims it with [`CLAIMS_TAB`].
 ///
 /// [`Decrement`]/[`Increment`] on `left`/`right` are for a control that holds a
-/// *value* rather than a press — [`slider`](crate::widgets::Controls::slider)
-/// is the one. They
-/// carry no step: only the caller knows the range, and a library that picked
-/// one would be picking it for a percentage and a font size alike.
+/// *value* rather than a press, such as
+/// [`slider`](crate::widgets::Controls::slider). They carry no step; the
+/// caller applies its own.
 pub fn bindings() -> Vec<KeyBinding> {
     let mut bindings = Vec::new();
     bindings.extend([
@@ -154,7 +149,7 @@ fn claims_tab(window: &Window) -> bool {
 ///
 /// Pressing dispatches [`Activate`]. Use [`pressable`] to route it and a click
 /// through one callback, or handle it separately for custom interaction.
-pub fn focusable(theme: &Theme, handle: &FocusHandle, el: Div) -> Div {
+pub fn focusable<E: InteractiveElement>(theme: &Theme, handle: &FocusHandle, el: E) -> E {
     // `tab_stop` writes through to the shared focus entry, so re-asserting it
     // every render is free and keeps the flag next to the element that wants
     // it, rather than at whatever distant place the handle was constructed.

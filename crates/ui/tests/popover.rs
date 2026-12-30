@@ -1,6 +1,14 @@
-use gpui::SharedString;
+use gpui::{
+    Anchor, Context, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point,
+    Render, SharedString, Styled as _, TestAppContext, VisualTestContext, Window, div, point, px,
+    size,
+};
+use ui::{
+    menu::MenuHeight,
+    popover::{placement::Placement, *},
+};
 
-use ui::popover::*;
+const POSITIONED_MENU_CONTENT: &str = "positioned-menu-content";
 
 #[test]
 fn trigger_press_note_distinguishes_dismiss_from_open() {
@@ -133,16 +141,6 @@ fn key_classification() {
 }
 
 #[test]
-fn tracked_upper_spaces_letters() {
-    assert_eq!(tracked_upper("ab"), "A\u{200A}B");
-    assert_eq!(
-        tracked_upper("Question"),
-        "Q\u{200A}U\u{200A}E\u{200A}S\u{200A}T\u{200A}I\u{200A}O\u{200A}N"
-    );
-    assert_eq!(tracked_upper(""), "");
-}
-
-#[test]
 fn loadable_accessors() {
     let l: Loadable<u32> = Loadable::Ready(7);
     assert_eq!(l.ready(), Some(&7));
@@ -151,4 +149,109 @@ fn loadable_accessors() {
     assert_eq!(e.error(), Some("boom"));
     assert!(Loadable::<u32>::Loading.is_loading());
     assert_eq!(Loadable::<u32>::default(), Loadable::Idle);
+}
+
+#[test]
+fn menu_height_stays_compact_and_shrinks_to_available_space() {
+    let policy = MenuHeight::default();
+    assert_eq!(policy.rows, 12);
+    assert_eq!(policy.limit(px(800.)), policy.limit(px(2000.)));
+    assert_eq!(policy.limit(px(120.)), px(120.));
+    assert_eq!(policy.limit(px(-10.)), px(0.));
+    assert!(MenuHeight { rows: 6 }.limit(px(800.)) < policy.limit(px(800.)));
+}
+
+#[test]
+fn menus_flip_when_the_preferred_side_cannot_fit() {
+    let viewport = size(px(800.), px(600.));
+    let below = Placement::new(
+        Anchor::TopLeft,
+        point(px(100.), px(580.)),
+        px(300.),
+        viewport,
+        px(8.),
+        px(6.),
+    );
+    let origin = below.origin(size(px(200.), px(300.)));
+    assert_eq!(origin, point(px(100.), px(274.)));
+    assert!(below.available_height >= px(300.));
+
+    let above = Placement::new(
+        Anchor::BottomRight,
+        point(px(780.), px(20.)),
+        px(300.),
+        viewport,
+        px(8.),
+        px(6.),
+    );
+    let origin = above.origin(size(px(200.), px(300.)));
+    assert_eq!(origin, point(px(580.), px(26.)));
+    assert!(above.available_height >= px(300.));
+}
+
+#[test]
+fn menus_use_the_available_side_and_keep_window_margins() {
+    let placement = Placement::new(
+        Anchor::TopLeft,
+        point(px(390.), px(150.)),
+        px(500.),
+        size(px(400.), px(300.)),
+        px(8.),
+        px(6.),
+    );
+    assert_eq!(placement.available_height, px(136.));
+    let origin = placement.origin(size(px(200.), placement.available_height));
+    assert_eq!(origin, point(px(192.), px(156.)));
+    assert_eq!(origin.y + placement.available_height, px(292.));
+}
+
+struct PositionedMenu {
+    corner: Option<MenuCorner>,
+    at: Point<Pixels>,
+}
+
+impl Render for PositionedMenu {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let content = div()
+            .debug_selector(|| POSITIONED_MENU_CONTENT.into())
+            .w(px(80.))
+            .h(px(60.))
+            .into_any_element();
+        let menu = match self.corner {
+            Some(corner) => menu_at_with_corner("positioned-menu", self.at, corner, content, None),
+            None => menu_at("positioned-menu", self.at, content, None),
+        };
+        div().size_full().child(menu)
+    }
+}
+
+#[gpui::test]
+fn a_menu_pins_the_requested_corner_and_flips_at_the_edge(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        theme::Theme::install(theme::Appearance::Dark, cx);
+        cx.set_reduce_motion(true);
+    });
+    for (corner, at, expected) in [
+        (None, (140., 120.), (140., 120.)),
+        (Some(MenuCorner::TopLeft), (140., 120.), (140., 120.)),
+        (Some(MenuCorner::TopRight), (140., 120.), (60., 120.)),
+        (Some(MenuCorner::BottomLeft), (140., 120.), (140., 60.)),
+        (Some(MenuCorner::BottomRight), (140., 120.), (60., 60.)),
+        (Some(MenuCorner::BottomLeft), (140., 20.), (140., 20.)),
+    ] {
+        let window = cx.add_window(move |_, _| PositionedMenu {
+            corner,
+            at: point(px(at.0), px(at.1)),
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(size(px(400.), px(300.)));
+        visual.run_until_parked();
+
+        let bounds = visual.debug_bounds(POSITIONED_MENU_CONTENT).unwrap();
+        assert_eq!(
+            bounds.origin,
+            point(px(expected.0), px(expected.1)),
+            "{corner:?} at {at:?}"
+        );
+    }
 }

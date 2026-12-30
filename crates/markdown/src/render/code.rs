@@ -1,28 +1,22 @@
 //! Code blocks.
 
 use super::*;
-use ui::input::overdraw::Layers;
+use gpui::{Context, Task};
+use ui::input::{Edit, overdraw::Layers};
 
 /// The shaped lines of a fence, the canvas that paints the selection and the
 /// annotations under them, and the one that paints the caret over them.
+///
+/// Highlighting recolors runs only — layout does not move, so `spans` of
+/// `None` paints the same block in one plain run.
 pub(super) fn code_lines(
-    language: Option<&str>,
     code: &str,
+    spans: Option<Highlights>,
     overlay: Overlay,
     typography: &Typography,
     theme: &Theme,
-    cx: &App,
 ) -> (AnyElement, AnyElement, Vec<AnyElement>) {
     let ix = overlay.block;
-    // Highlighting recolors runs only — layout does not move, so a build with
-    // no highlighter installed paints the same block in one plain run.
-    // Markdown is the one language this crate can colour on its own, which is
-    // what a source view is painted with where no highlighter reaches.
-    let spans = crate::fence::highlight::spans(cx, language, code).or_else(|| {
-        language
-            .filter(|language| crate::source::is_markdown(language))
-            .map(|_| crate::source::spans(code))
-    });
     // Each source line's own layout, with the slice of the code it covers —
     // the caret and a click both resolve through these. A wrapped line is
     // several rows of one layout, which is the case `range_rects` already
@@ -35,7 +29,7 @@ pub(super) fn code_lines(
         .map(|line| {
             let start = offset;
             offset += line.len() + 1;
-            let (styled, runs) = code_line(line, start, spans.as_deref(), theme);
+            let (styled, runs) = code_line(line, start, spans.as_ref(), theme);
             rows.push((start..start + line.len(), styled.layout().clone(), runs));
             styled.into_any_element()
         })
@@ -81,6 +75,153 @@ pub(super) fn code_lines(
 /// A highlighted byte range of a text.
 pub(super) type Span = (Range<usize>, theme::HighlightKind);
 
+/// `code`'s spans in `language`. Markdown is the one language this crate
+/// colours on its own, where no highlighter does.
+pub(super) fn highlight(
+    highlighter: Option<crate::Highlighter>,
+    language: Option<&str>,
+    code: &str,
+) -> Option<Vec<Span>> {
+    let language = language?;
+    highlighter
+        .and_then(|highlighter| highlighter(language, code))
+        .or_else(|| crate::source::is_markdown(language).then(|| crate::source::spans(code)))
+}
+
+/// A fence's spans, kept across frames.
+///
+/// Code seen for the first time is highlighted in place. An edit to it is
+/// highlighted on the background executor, one job at a time, and until that
+/// lands the spans from before it stand, with none over the bytes it replaced.
+#[derive(Default)]
+struct FenceSpans {
+    code: Arc<str>,
+    /// The hash of the language, code and highlighter generation last painted.
+    painted: Option<u64>,
+    /// The one the last highlighting was of.
+    found_for: Option<u64>,
+    spans: Option<Highlights>,
+    job: Option<Task<()>>,
+}
+
+impl FenceSpans {
+    fn paint(
+        &mut self,
+        language: Option<&str>,
+        code: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Highlights> {
+        let mut hasher = DefaultHasher::new();
+        (language, code, crate::fence::highlight::generation(cx)).hash(&mut hasher);
+        let key = hasher.finish();
+        if self.painted != Some(key) {
+            let edit = Edit::between(&self.code, code);
+            // Fences are held by index, so one edited out of recognition is
+            // another fence.
+            let kept = self.code.len() - (edit.old_end - edit.start);
+            if self.painted.is_none() || kept * 2 < self.code.len() {
+                let highlighter = crate::fence::highlight::installed(cx);
+                self.spans = highlight(highlighter, language, code).map(Highlights::from);
+                self.found_for = Some(key);
+                self.job = None;
+            } else {
+                self.spans = self.spans.as_ref().map(|spans| spans.carried(edit));
+            }
+            self.code = code.into();
+            self.painted = Some(key);
+        }
+        if self.found_for != Some(key) && self.job.is_none() {
+            self.job = Some(self.find(key, language, cx));
+        }
+        self.spans.clone()
+    }
+
+    fn find(&self, key: u64, language: Option<&str>, cx: &mut Context<Self>) -> Task<()> {
+        let highlighter = crate::fence::highlight::installed(cx);
+        let (language, code) = (language.map(str::to_owned), self.code.clone());
+        cx.spawn(async move |held, cx| {
+            let job = code.clone();
+            let found = cx
+                .background_executor()
+                .spawn(async move { highlight(highlighter, language.as_deref(), &job) })
+                .await;
+            held.update(cx, |held, cx| {
+                let since = Edit::between(&code, &held.code);
+                held.spans = found.map(|spans| Highlights::from(spans).carried(since));
+                held.found_for = Some(key);
+                held.job = None;
+                cx.notify();
+            })
+            .ok();
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Highlights {
+    pub spans: Rc<[Span]>,
+    ordered: bool,
+}
+
+impl From<Vec<Span>> for Highlights {
+    fn from(spans: Vec<Span>) -> Self {
+        let ordered = spans.windows(2).all(|pair| {
+            let (first, second) = (&pair[0].0, &pair[1].0);
+            first.start <= second.start && first.end <= second.end
+        });
+        Self {
+            spans: spans.into(),
+            ordered,
+        }
+    }
+}
+
+impl Highlights {
+    /// The spans of fence `ix`, holding `code` in `language`.
+    fn fence(
+        ix: usize,
+        language: Option<&str>,
+        code: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Self> {
+        window
+            .use_keyed_state(("md-fence-spans", ix), cx, |_, _| FenceSpans::default())
+            .update(cx, |held, cx| held.paint(language, code, cx))
+    }
+
+    /// These spans in the text `edit` leaves, with none over what it put in.
+    pub(super) fn carried(&self, edit: Edit) -> Self {
+        let shift = |at: usize| at - edit.old_end + edit.new_end;
+        let mut kept = Vec::with_capacity(self.spans.len());
+        for (range, kind) in self.spans.iter() {
+            if range.start < edit.start {
+                kept.push((range.start..range.end.min(edit.start), *kind));
+            }
+            if range.end > edit.old_end {
+                kept.push((
+                    shift(range.start.max(edit.old_end))..shift(range.end),
+                    *kind,
+                ));
+            }
+        }
+        kept.into()
+    }
+
+    fn within(&self, start: usize, end: usize) -> impl Iterator<Item = &Span> {
+        let spans = if self.ordered {
+            let first = self.spans.partition_point(|(range, _)| range.end <= start);
+            let rest = &self.spans[first..];
+            &rest[..rest.partition_point(|(range, _)| range.start < end)]
+        } else {
+            &self.spans
+        };
+        spans
+            .iter()
+            .filter(move |(range, _)| range.end > start && range.start < end)
+    }
+}
+
 /// One line of code, coloured by the spans over the text it came from, and
 /// its runs.
 ///
@@ -89,7 +230,7 @@ pub(super) type Span = (Range<usize>, theme::HighlightKind);
 pub(super) fn code_line(
     line: &str,
     start: usize,
-    spans: Option<&[Span]>,
+    spans: Option<&Highlights>,
     theme: &Theme,
 ) -> (StyledText, Vec<TextRun>) {
     let mono = font(theme.font_mono.clone());
@@ -105,7 +246,7 @@ pub(super) fn code_line(
     let mut pos = 0usize;
     if let Some(spans) = spans {
         let end = start + line.len();
-        for (range, kind) in spans.iter().filter(|(r, _)| r.end > start && r.start < end) {
+        for (range, kind) in spans.within(start, end) {
             let s = range.start.clamp(start, end) - start;
             let e = range.end.min(end) - start;
             if s > pos {
@@ -267,15 +408,22 @@ pub(super) fn code_block(
     cx: &mut App,
 ) -> AnyElement {
     let ix = overlay.block;
-    let (underlay, over, lines) = code_lines(language, code, overlay, typography, theme, cx);
-    let body = code_body(
-        ix,
-        underlay,
-        over,
-        lines,
-        typography,
-        cx.markdown_layout().wrap_code,
-    );
+    let spans = Highlights::fence(ix, language, code, window, cx);
+    let (underlay, over, lines) = code_lines(code, spans, overlay, typography, theme);
+    let wrap = cx.markdown_layout().wrap_code;
+    let scroll = (!wrap).then(|| {
+        let scroll = window
+            .use_keyed_state(("md-code-scroller", ix), cx, |_, _| {
+                gpui::ScrollHandle::new()
+            })
+            .read(cx)
+            .clone();
+        if let Some(layouts) = overlay.layouts {
+            layouts.record_fence(ix, scroll.clone());
+        }
+        scroll
+    });
+    let body = code_body(ix, underlay, over, lines, typography, scroll.as_ref());
 
     fence_panel(theme)
         // The band is unconditional: it is where the copy button already floats,
@@ -308,21 +456,22 @@ pub(super) fn code_block(
                 ),
         )
         .child(body)
-        .children(note.map(|note| fence_note(note, theme)))
+        .children(note.map(|note| fence_note(note, ix, window, cx)))
         .children(
             (overlay.copy == CopyButton::Shown).then(|| copy_button(code, ix, theme, window, cx)),
         )
         .into_any_element()
 }
 
-/// The lines of a fence, wrapped to the block or scrolling sideways under it.
+/// The lines of a fence: wrapped to the block, or scrolling sideways under
+/// `scroll`.
 pub(super) fn code_body(
     ix: usize,
     underlay: AnyElement,
     over: AnyElement,
     lines: Vec<AnyElement>,
     typography: &Typography,
-    wrap: bool,
+    scroll: Option<&gpui::ScrollHandle>,
 ) -> AnyElement {
     let column = div()
         .flex()
@@ -336,26 +485,30 @@ pub(super) fn code_body(
         .text_size(px(typography.code.size()))
         .line_height(px(typography.code.line_height()))
         .child(underlay);
-    if wrap {
+    let Some(scroll) = scroll else {
         // The column is the block's width here rather than its widest line's,
         // which is what gives the text something to wrap against.
-        body.child(column.w_full()).child(over).into_any_element()
-    } else {
-        ui::scroll::Viewport::new(
-            format!("md-code-scroll-{ix}"),
-            body.flex()
-                .flex_row()
-                .whitespace_nowrap()
-                // The padding belongs to the lines, not to the scroller: a scroll
-                // container's trailing padding is not part of what it will scroll
-                // to, so the last characters of a long line sit behind the right
-                // edge with nowhere left to go. As a row's only item this column is
-                // sized by its widest line, and the padding rides along inside that
-                // width.
-                .child(column.items_start())
-                .child(over),
-            gpui::Axis::Horizontal,
-        )
-        .into_any_element()
-    }
+        return body.child(column.w_full()).child(over).into_any_element();
+    };
+    ui::scroll::Viewport::new(
+        format!("md-code-scroll-{ix}"),
+        body.flex()
+            .flex_row()
+            .whitespace_nowrap()
+            // The padding belongs to the lines, not to the scroller: a scroll
+            // container's trailing padding is not part of what it will scroll
+            // to, so the last characters of a long line sit behind the right
+            // edge with nowhere left to go. As a row's only item this column is
+            // sized by its widest line, and the padding rides along inside that
+            // width.
+            .child(column.items_start())
+            .child(over),
+        gpui::Axis::Horizontal,
+    )
+    .track_scroll(scroll)
+    .into_any_element()
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/highlights.rs"]
+mod tests;

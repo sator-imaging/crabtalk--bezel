@@ -30,6 +30,7 @@ impl Theme {
             border_faint: paint::hairline_for(Appearance::Dark, 0.06),
             border: paint::hairline_for(Appearance::Dark, 0.08),
             border_strong: paint::hairline_for(Appearance::Dark, 0.14),
+            canvas_grid: paint::hairline_for(Appearance::Dark, 0.08),
             text: TextInk::color(Appearance::Dark, Ink::APPKIT.dark.text),
             text_muted: TextInk::color(Appearance::Dark, Ink::APPKIT.dark.muted),
             text_faint: TextInk::color(Appearance::Dark, Ink::APPKIT.dark.faint),
@@ -79,6 +80,7 @@ impl Theme {
             window_blur: Self::WINDOW_BLUR,
             vibrancy: crate::behind_window_blending(),
             glass: crate::LENSED,
+            selection_material: crate::SelectionMaterial::Glass,
             // SwiftUI's frost, measured 2026-08-31: `tint / (1 - gain)` implies
             // one tone across all five thicknesses (49.8 down to 45.3), and the
             // sigma does not move with them. The rim is bezel's, not Apple's —
@@ -190,6 +192,7 @@ impl Theme {
             border_faint: paint::hairline_for(Appearance::Light, 0.06),
             border: paint::hairline_for(Appearance::Light, 0.08),
             border_strong: paint::hairline_for(Appearance::Light, 0.14),
+            canvas_grid: paint::hairline_for(Appearance::Light, 0.08),
             text: TextInk::color(Appearance::Light, Ink::APPKIT.light.text),
             text_muted: TextInk::color(Appearance::Light, Ink::APPKIT.light.muted),
             text_faint: TextInk::color(Appearance::Light, Ink::APPKIT.light.faint),
@@ -243,6 +246,7 @@ impl Theme {
             window_blur: Self::WINDOW_BLUR,
             vibrancy: crate::behind_window_blending(),
             glass: crate::LENSED,
+            selection_material: crate::SelectionMaterial::Glass,
             // Measured 2026-08-30, macOS 26.3 LIGHT, same instruments. The
             // material is not a tone-flip of dark: `regular` keeps its opacity
             // (86%) and swaps a 19% grey base for a 97% white one, which is why
@@ -373,12 +377,12 @@ fn ansi(table: [u32; 16]) -> [gpui::Hsla; 16] {
 const SYSTEM_SANS: &str = ".SystemUIFont";
 
 /// The mono face has no alias of its own, so each backend is named here.
-/// macOS wants the dot-name — "SF Mono" does not resolve. wasm has only what
+/// macOS and iOS want the dot-name — "SF Mono" does not resolve. wasm has only what
 /// gpui-web bundles, which `.ZedMono` names.
 fn system_mono() -> &'static str {
     if cfg!(target_family = "wasm") {
         ".ZedMono"
-    } else if cfg!(target_os = "macos") {
+    } else if cfg!(any(target_os = "macos", target_os = "ios")) {
         ".AppleSystemUIFontMonospaced"
     } else if cfg!(target_os = "windows") {
         // Ships with Windows 11 and with Terminal. Nothing names a second

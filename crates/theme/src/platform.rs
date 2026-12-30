@@ -1,10 +1,17 @@
-//! What the renderer and the compositor will do behind our paint.
+//! What the platform does around our paint: its input, its renderer and its
+//! compositor.
 
-/// Whether this build has the backdrop-blur primitive behind it — the lens a
-/// glass surface refracts through, and the frost a card lays over the content
-/// it covers. Metal's and wgpu's; it tracks the gpui in use rather than the
-/// platform, and the DirectX renderer carries no such primitive.
-pub const LENSED: bool = cfg!(any(target_os = "macos", target_family = "wasm"));
+/// Whether the platform's primary input hovers: a pointer, not a finger. iOS
+/// is touch first.
+pub const HOVERS: bool = !cfg!(target_os = "ios");
+
+/// Whether this build supplies floating material effects.
+/// macOS uses AppKit, iOS UIKit; web uses the renderer's material primitive.
+pub const LENSED: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_family = "wasm"
+));
 
 /// Whether the compositor blends a material behind a translucent window —
 /// AppKit's `.behindWindow` blending, and Mica on Windows.

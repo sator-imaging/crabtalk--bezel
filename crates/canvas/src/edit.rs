@@ -11,13 +11,10 @@
 //!
 //! [`CanvasView`]: crate::CanvasView
 
-use std::{cell::OnceCell, rc::Rc};
-
-use gpui::{Point, Size, point};
-
 use crate::{
     change::{self, Change},
     clip, contain,
+    document::Document,
     drag::DragHandler,
     edge::EdgeKinds,
     handle::Handle,
@@ -26,14 +23,38 @@ use crate::{
     mindmap,
     model::{Canvas, Node, Side},
     options::Options,
+    preview::Preview,
     snap::{Guide, Snap},
+    tool::Armed,
 };
+use gpui::{Pixels, Point, Size, point};
+use std::{cell::OnceCell, collections::HashSet, path::PathBuf, rc::Rc};
 
 // A change is handed on and dropped, never kept in bulk; boxing its node would
 // only put a `Box::new` in every filter.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum CanvasEvent {
+    ContextMenu {
+        position: Point<Pixels>,
+        at: Point<f32>,
+        item: Option<Item>,
+    },
+    OpenRequested {
+        id: String,
+    },
+    EditRequested {
+        id: String,
+    },
+    FilesDropped {
+        at: Point<f32>,
+        paths: Vec<PathBuf>,
+    },
+    ConnectionRequested {
+        from: String,
+        handle: Handle,
+        at: (i64, i64),
+    },
     /// A batch landed in the document, the view's own measured heights and
     /// layout included.
     Changed(Vec<Change>),
@@ -50,19 +71,28 @@ pub enum Item {
     Edge(String),
 }
 
+/// Where a view looks: the canvas point in its middle, and its zoom.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera {
+    pub center: (f32, f32),
+    pub zoom: f32,
+}
+
+/// How a view first frames its document, in the first frame it knows its
+/// size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Opening {
+    /// The whole document in view, as [`CanvasEditor::fit`].
+    Fit,
+    At(Camera),
+}
+
 /// Decides each change before it lands: it, another, or `None` to refuse. It
 /// sees the document and the change, nothing else.
 type Filter = Rc<dyn Fn(&Canvas, Change) -> Option<Change>>;
 
-/// One undoable edit: the changes that take it back, and the typing session it
-/// belongs to, which later typing joins.
-struct Step {
-    changes: Vec<Change>,
-    group: Option<u64>,
-}
-
 pub struct CanvasEditor {
-    canvas: Canvas,
+    pub(crate) document: Document,
     kinds: Kinds,
     edge_kinds: EdgeKinds,
     layout: Layout,
@@ -73,11 +103,7 @@ pub struct CanvasEditor {
     filter: Option<Filter>,
     /// Nodes, or one edge; the primary is last.
     selection: Vec<Item>,
-    undo: Vec<Step>,
-    redo: Vec<Step>,
-    /// The typing session edits now join, and the last one handed out.
     pub(crate) group: Option<u64>,
-    groups: u64,
     /// Where the canvas origin sits, in pixels from the view's top left.
     pan: Point<f32>,
     zoom: f32,
@@ -86,12 +112,16 @@ pub struct CanvasEditor {
     framed: Option<Size<f32>>,
     /// Panned or zoomed, so a new viewport no longer re-centres.
     touched: bool,
+    /// Applied by [`Self::frame`] once the viewport is known.
+    opening: Option<Opening>,
     /// A node to bring into view once layout has placed it.
     reveal: Option<String>,
     stale: bool,
     /// The document as a gesture in hand would leave it.
-    preview: Option<Canvas>,
+    preview: Option<Preview>,
     preview_stale: bool,
+    presentation_revision: u64,
+    pub(crate) edge_kinds_revision: u64,
     containment: OnceCell<contain::Index>,
     preview_containment: OnceCell<contain::Index>,
     /// What a drop would do beyond its moves, drawn while a node is held.
@@ -101,6 +131,8 @@ pub struct CanvasEditor {
     events: Vec<CanvasEvent>,
     /// History or a new document replaced what an open editor holds.
     rewound: bool,
+    /// What the next press puts down.
+    armed: Option<Armed>,
 }
 
 impl CanvasEditor {
@@ -108,7 +140,7 @@ impl CanvasEditor {
     /// the spec's until [`Self::with_kinds`].
     pub fn new(canvas: Canvas, layout: Layout) -> Self {
         Self {
-            canvas,
+            document: Document::new(canvas),
             kinds: Kinds::new(),
             edge_kinds: EdgeKinds::new(),
             layout,
@@ -117,25 +149,26 @@ impl CanvasEditor {
             options: Options::default(),
             filter: None,
             selection: Vec::new(),
-            undo: Vec::new(),
-            redo: Vec::new(),
             group: None,
-            groups: 0,
             pan: point(0.0, 0.0),
             zoom: 1.0,
             viewport: None,
             framed: None,
             touched: false,
+            opening: None,
             reveal: None,
             stale: true,
             preview: None,
             preview_stale: false,
+            presentation_revision: 0,
+            edge_kinds_revision: 0,
             containment: OnceCell::new(),
             preview_containment: OnceCell::new(),
             pending: Vec::new(),
             guides: Vec::new(),
             events: Vec::new(),
             rewound: false,
+            armed: None,
         }
     }
 
@@ -187,19 +220,26 @@ impl CanvasEditor {
 
     /// The document as a save would write it.
     pub fn canvas(&self) -> &Canvas {
-        &self.canvas
+        &self.document.canvas
     }
 
     /// The document with the gesture in hand over it: what paints.
     pub fn painted(&self) -> &Canvas {
-        self.preview.as_ref().unwrap_or(&self.canvas)
+        self.preview
+            .as_ref()
+            .map_or(&self.document.canvas, |preview| &preview.canvas)
     }
 
     pub fn kinds(&self) -> &Kinds {
         &self.kinds
     }
 
+    pub(crate) fn paint_revision(&self) -> (u64, u64) {
+        (self.document.revision, self.presentation_revision)
+    }
+
     pub fn set_kinds(&mut self, kinds: Kinds) {
+        self.presentation_revision += 1;
         self.kinds = kinds;
         self.containment.take();
         self.preview_containment.take();
@@ -211,15 +251,29 @@ impl CanvasEditor {
     }
 
     pub fn set_edge_kinds(&mut self, kinds: EdgeKinds) {
+        self.edge_kinds_revision += 1;
+        self.presentation_revision += 1;
         self.edge_kinds = kinds;
     }
 
     /// A new document, with no history.
     pub fn set_canvas(&mut self, canvas: Canvas) {
-        self.canvas = canvas;
+        self.presentation_revision += 1;
+        self.document = Document::new(canvas);
         self.containment.take();
-        (self.undo, self.redo, self.group) = (Vec::new(), Vec::new(), None);
+        self.group = None;
         self.clear_preview();
+        self.rewound = true;
+        self.prune();
+        self.stale = true;
+    }
+
+    pub(crate) fn take_document(&mut self, document: Document) {
+        self.presentation_revision += 1;
+        self.document = document;
+        self.containment.take();
+        self.clear_preview();
+        self.group = None;
         self.rewound = true;
         self.prune();
         self.stale = true;
@@ -229,10 +283,13 @@ impl CanvasEditor {
     /// first, against the document before the batch. `false` when one was
     /// refused, and then none lands.
     pub fn submit(&mut self, changes: impl IntoIterator<Item = Change>) -> bool {
+        if self.options.read_only {
+            return false;
+        }
         let changes: Vec<Change> = match &self.filter {
             Some(filter) => match changes
                 .into_iter()
-                .map(|change| filter(&self.canvas, change))
+                .map(|change| filter(&self.document.canvas, change))
                 .collect()
             {
                 Some(changes) => changes,
@@ -250,63 +307,50 @@ impl CanvasEditor {
         if changes.is_empty() {
             return;
         }
-        let undo = change::apply_all(&mut self.canvas, &changes);
-        if !undo.is_empty() {
-            self.redo.clear();
-            match self.undo.last_mut() {
-                Some(step) if self.group.is_some() && step.group == self.group => {
-                    step.changes.splice(0..0, undo);
-                }
-                _ => {
-                    self.undo.push(Step {
-                        changes: undo,
-                        group: self.group,
-                    });
-                    if self.undo.len() > self.options.history {
-                        self.undo.remove(0);
-                    }
-                }
-            }
-        }
+        self.document
+            .apply(&changes, self.group, self.options.history);
         self.landed(changes);
+    }
+
+    pub(crate) fn cancel_group(&mut self) {
+        if let Some(group) = self.group
+            && let Some(changes) = self.document.cancel_group(group)
+        {
+            self.rewind(changes);
+        }
     }
 
     /// What `cmd-z` does: take back the last edit, past the filter — one that
     /// landed through [`Self::submit`] or [`Self::apply`]. `false` when there
     /// is none.
     pub fn undo(&mut self) -> bool {
-        let Some(step) = self.undo.pop() else {
+        if self.options.read_only {
+            return false;
+        }
+        let Some(changes) = self.document.undo() else {
             return false;
         };
-        let redo = change::apply_all(&mut self.canvas, &step.changes);
-        self.redo.push(Step {
-            changes: redo,
-            group: None,
-        });
-        self.rewind(step.changes);
+        self.rewind(changes);
         true
     }
 
-    /// What `cmd-shift-z` does.
     pub fn redo(&mut self) -> bool {
-        let Some(step) = self.redo.pop() else {
+        if self.options.read_only {
+            return false;
+        }
+        let Some(changes) = self.document.redo() else {
             return false;
         };
-        let undo = change::apply_all(&mut self.canvas, &step.changes);
-        self.undo.push(Step {
-            changes: undo,
-            group: None,
-        });
-        self.rewind(step.changes);
+        self.rewind(changes);
         true
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        !self.options.read_only && self.document.can_undo()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        !self.options.read_only && self.document.can_redo()
     }
 
     /// Typing after a step taken back starts a step of its own.
@@ -362,14 +406,51 @@ impl CanvasEditor {
         }
     }
 
+    /// Have the next press put down `armed`'s placement, or, with `None`,
+    /// go back to selecting.
+    pub fn arm(&mut self, armed: Option<Armed>) {
+        self.armed = armed;
+    }
+
+    /// What the next press puts down.
+    pub fn armed(&self) -> Option<&Armed> {
+        self.armed.as_ref()
+    }
+
     pub fn node_can(&self, id: &str, what: Capability) -> bool {
-        self.canvas
+        if self.options.read_only && what != Capability::Selectable {
+            return false;
+        }
+        self.document
+            .canvas
             .node(id)
             .is_some_and(|node| self.kinds.allows(node, what))
     }
 
+    fn retain_allowed(&self, ids: &mut Vec<String>, what: Capability) {
+        if ids.len() <= 1 {
+            ids.retain(|id| self.node_can(id, what));
+            return;
+        }
+        if self.options.read_only && what != Capability::Selectable {
+            ids.clear();
+            return;
+        }
+        let canvas = self.canvas();
+        let indices = canvas.node_indices();
+        ids.retain(|id| {
+            indices
+                .get(id.as_str())
+                .is_some_and(|&index| self.kinds.allows(&canvas.nodes[index], what))
+        });
+    }
+
     pub fn edge_can(&self, id: &str, what: Capability) -> bool {
-        self.canvas
+        if self.options.read_only && what != Capability::Selectable {
+            return false;
+        }
+        self.document
+            .canvas
             .edge(id)
             .is_some_and(|edge| self.edge_kinds.allows(edge, what))
     }
@@ -381,11 +462,8 @@ impl CanvasEditor {
 
     /// Select these nodes, the primary last, those that may be selected. Any
     /// lets the edge go.
-    pub fn set_selection(&mut self, ids: Vec<String>) {
-        let ids: Vec<String> = ids
-            .into_iter()
-            .filter(|id| self.node_can(id, Capability::Selectable))
-            .collect();
+    pub fn set_selection(&mut self, mut ids: Vec<String>) {
+        self.retain_allowed(&mut ids, Capability::Selectable);
         if !ids.is_empty() {
             self.select_edge(None);
         }
@@ -411,22 +489,22 @@ impl CanvasEditor {
 
     /// What `cmd-a` does.
     pub fn select_all(&mut self) {
-        let ids = self.canvas.nodes.iter().map(|n| n.id.clone()).collect();
+        let ids = self
+            .document
+            .canvas
+            .nodes
+            .iter()
+            .map(|n| n.id.clone())
+            .collect();
         self.set_selection(ids);
     }
 
     /// Let go of what the document no longer holds.
     fn prune(&mut self) {
-        let kept = self
-            .selected_nodes()
-            .into_iter()
-            .filter(|id| self.canvas.node(id).is_some())
-            .map(str::to_owned)
-            .collect();
-        self.set_selection(kept);
+        self.set_selection(self.nodes());
         if self
             .selected_edge()
-            .is_some_and(|id| self.canvas.edge(id).is_none())
+            .is_some_and(|id| self.document.canvas.edge(id).is_none())
         {
             self.select_edge(None);
         }
@@ -439,13 +517,39 @@ impl CanvasEditor {
             .collect()
     }
 
+    pub fn bring_to_front(&mut self) {
+        let selected = self.selected_nodes();
+        let ids: Vec<String> = self
+            .canvas()
+            .nodes
+            .iter()
+            .filter(|node| !selected.contains(&node.id.as_str()))
+            .chain(
+                self.canvas()
+                    .nodes
+                    .iter()
+                    .filter(|node| selected.contains(&node.id.as_str())),
+            )
+            .map(|node| node.id.clone())
+            .collect();
+        if self
+            .canvas()
+            .nodes
+            .iter()
+            .map(|node| &node.id)
+            .ne(ids.iter())
+        {
+            self.submit([Change::OrderNodes { ids }]);
+        }
+    }
+
     /// What `cmd-c` copies: the selection, with its branches under a tree and
     /// everything it holds, as JSON Canvas.
     pub fn copy(&self) -> Option<String> {
         if self.selection.iter().all(|i| matches!(i, Item::Edge(_))) {
             return None;
         }
-        Some(clip::fragment(&self.canvas, &self.contents(&self.reach())).to_json())
+        Some(clip::fragment(&self.document.canvas, &self.contents(&self.reach())).to_json())
     }
 
     /// What `cmd-x` does: the copy, and the selection gone.
@@ -464,8 +568,11 @@ impl CanvasEditor {
         });
         let under = self
             .selected()
-            .and_then(|id| (self.layout.paste_under)(&self.canvas, id));
-        let at = match under.as_deref().and_then(|id| self.canvas.node(id)) {
+            .and_then(|id| (self.layout.paste_under)(&self.document.canvas, id));
+        let at = match under
+            .as_deref()
+            .and_then(|id| self.document.canvas.node(id))
+        {
             Some(parent) => (parent.x + parent.width + mindmap::GAP_X, parent.y),
             None => {
                 let (x, y) = self.center();
@@ -482,11 +589,11 @@ impl CanvasEditor {
         let Some(primary) = self.selected().map(str::to_owned) else {
             return;
         };
-        let fragment = clip::fragment(&self.canvas, &self.contents(&self.reach()));
+        let fragment = clip::fragment(&self.document.canvas, &self.contents(&self.reach()));
         let Some(((x, y), _)) = clip::bounds(&fragment) else {
             return;
         };
-        let under = (self.layout.duplicate_under)(&self.canvas, &primary);
+        let under = (self.layout.duplicate_under)(&self.document.canvas, &primary);
         self.place(
             &fragment,
             (
@@ -499,7 +606,7 @@ impl CanvasEditor {
 
     /// A fragment added through the filter, and selected.
     fn place(&mut self, fragment: &Canvas, at: (i64, i64), under: Option<&str>) {
-        let changes = clip::paste(&self.canvas, fragment, at, under);
+        let changes = clip::paste(&self.document.canvas, fragment, at, under);
         let added: Vec<String> = changes
             .iter()
             .filter_map(|change| match change {
@@ -515,10 +622,11 @@ impl CanvasEditor {
 
     /// The selection, each with its branch under a layout that grows trees.
     fn reach(&self) -> Vec<String> {
-        let mut ids: Vec<String> = Vec::new();
+        let mut ids = Vec::new();
+        let mut seen = HashSet::new();
         for id in self.selected_nodes() {
-            for id in (self.layout.reach)(&self.canvas, id) {
-                if !ids.contains(&id) {
+            for id in (self.layout.reach)(&self.document.canvas, id) {
+                if seen.insert(id.clone()) {
                     ids.push(id);
                 }
             }
@@ -532,15 +640,16 @@ impl CanvasEditor {
     }
 
     fn containment(&self) -> &contain::Index {
-        self.containment
-            .get_or_init(|| contain::Index::new(&self.canvas, |node| self.kinds.holds(node)))
+        self.containment.get_or_init(|| {
+            contain::Index::new(&self.document.canvas, |node| self.kinds.holds(node))
+        })
     }
 
     pub(crate) fn painted_containment(&self) -> &contain::Index {
         match &self.preview {
-            Some(preview) => self
-                .preview_containment
-                .get_or_init(|| contain::Index::new(preview, |node| self.kinds.holds(node))),
+            Some(preview) => self.preview_containment.get_or_init(|| {
+                contain::Index::new(&preview.canvas, |node| self.kinds.holds(node))
+            }),
             None => self.containment(),
         }
     }
@@ -559,24 +668,21 @@ impl CanvasEditor {
             return;
         };
         // What will not be deleted stays, and the rest goes.
-        let ids: Vec<String> = self
-            .reach()
-            .into_iter()
-            .filter(|id| self.node_can(id, Capability::Deletable))
-            .collect();
+        let mut ids = self.reach();
+        self.retain_allowed(&mut ids, Capability::Deletable);
         if ids.is_empty() {
             return;
         }
-        let next = mindmap::after_removal(&self.canvas, &primary);
+        let next = mindmap::after_removal(&self.document.canvas, &primary);
         if self.submit([Change::RemoveNodes { ids }]) {
-            self.select(next.filter(|next| self.canvas.node(next).is_some()));
+            self.select(next.filter(|next| self.document.canvas.node(next).is_some()));
         }
     }
 
     /// What an arrow does, the way the layout walks.
     pub fn select_toward(&mut self, arrow: Arrow) {
         let next = match self.selected() {
-            Some(id) => (self.layout.walk)(&self.canvas, id, arrow),
+            Some(id) => (self.layout.walk)(&self.document.canvas, id, arrow),
             None => self.first_root(),
         };
         if next.is_some() {
@@ -588,11 +694,8 @@ impl CanvasEditor {
     /// What a `shift`-arrow does: move what may be dragged, pinned under a
     /// tree. What a container holds goes with it either way.
     pub fn nudge(&mut self, arrow: Arrow) {
-        let ids: Vec<String> = self
-            .nodes()
-            .into_iter()
-            .filter(|id| self.node_can(id, Capability::Draggable))
-            .collect();
+        let mut ids = self.nodes();
+        self.retain_allowed(&mut ids, Capability::Draggable);
         if ids.is_empty() {
             return;
         }
@@ -600,7 +703,7 @@ impl CanvasEditor {
         let step = self.snap.grid.unwrap_or(self.options.nudge);
         let ids = self.contents(&ids);
         let pin = self.layout.pins;
-        let changes = mindmap::carry(&self.canvas, &ids, (dx * step, dy * step), pin);
+        let changes = mindmap::carry(&self.document.canvas, &ids, (dx * step, dy * step), pin);
         self.submit(changes);
     }
 
@@ -614,10 +717,10 @@ impl CanvasEditor {
         let changes = match parent {
             Some(parent) => self
                 .template(&parent)
-                .and_then(|node| mindmap::child(&self.canvas, &parent, node)),
+                .and_then(|node| mindmap::child(&self.document.canvas, &parent, node)),
             None => {
                 let node = self.kinds.fresh(None);
-                Some(vec![mindmap::root(&self.canvas, node, (0, 0))])
+                Some(vec![mindmap::root(&self.document.canvas, node, (0, 0))])
             }
         };
         self.added(changes)
@@ -626,13 +729,13 @@ impl CanvasEditor {
     /// What `enter` does. A root has no siblings, so it adds a child.
     pub fn add_sibling(&mut self) -> Option<String> {
         let of = self.selected()?.to_owned();
-        let changes = match mindmap::parent(&self.canvas, &of).map(str::to_owned) {
+        let changes = match mindmap::parent(&self.document.canvas, &of).map(str::to_owned) {
             Some(parent) => self
                 .template(&parent)
-                .and_then(|node| mindmap::sibling(&self.canvas, &of, node)),
+                .and_then(|node| mindmap::sibling(&self.document.canvas, &of, node)),
             None => self
                 .template(&of)
-                .and_then(|node| mindmap::child(&self.canvas, &of, node)),
+                .and_then(|node| mindmap::child(&self.document.canvas, &of, node)),
         };
         self.added(changes)
     }
@@ -642,8 +745,7 @@ impl CanvasEditor {
     pub fn add_root(&mut self, at: (i64, i64)) -> Option<String> {
         let node = self.kinds.fresh(None);
         let at = (at.0 - node.width / 2, at.1 - node.height / 2);
-        let root = mindmap::root(&self.canvas, node, at);
-        self.added(Some(vec![root]))
+        self.add_node(node, at)
     }
 
     /// A connector out of `from`'s `side` let go at `at`, as the layout reads
@@ -656,26 +758,41 @@ impl CanvasEditor {
         }
         if let Some(to) = self.node_under(at, from).map(str::to_owned) {
             if self.node_can(&to, Capability::Connectable) {
-                let changes = (self.layout.link)(&self.canvas, from, side, &to);
+                let changes = (self.layout.link)(&self.document.canvas, from, side, &to);
                 self.submit(named(changes, &handle.id, side));
             }
             return None;
         }
         let node = self.template(from)?;
-        let changes = (self.layout.extend)(&self.canvas, from, side, at, node);
+        self.extend_connection(from, handle, at, node)
+    }
+
+    /// Complete a connection request with the host's chosen node.
+    pub fn extend_connection(
+        &mut self,
+        from: &str,
+        handle: &Handle,
+        at: (i64, i64),
+        node: Node,
+    ) -> Option<String> {
+        let side = handle.side()?;
+        if self.canvas().node(from).is_none() || !self.node_can(from, Capability::Connectable) {
+            return None;
+        }
+        let changes = (self.layout.extend)(self.canvas(), from, side, at, node);
         self.added(changes.map(|changes| named(changes, &handle.id, side)))
     }
 
     /// A batch that adds a node, as one undo step through the filter; the
     /// node selected and brought into view.
-    fn added(&mut self, changes: Option<Vec<Change>>) -> Option<String> {
+    pub(crate) fn added(&mut self, changes: Option<Vec<Change>>) -> Option<String> {
         let changes = changes?;
         let id = change::added(&changes)?.to_owned();
         let group = self.next_group();
         self.group = Some(group);
         let landed = self.submit(changes);
         self.group = None;
-        if !landed || self.canvas.node(&id).is_none() {
+        if !landed || self.document.canvas.node(&id).is_none() {
             return None;
         }
         self.select(Some(id.clone()));
@@ -686,25 +803,24 @@ impl CanvasEditor {
     /// The typing session of the last step, which typing into what it added
     /// joins.
     pub(crate) fn last_group(&self) -> Option<u64> {
-        self.undo.last().and_then(|step| step.group)
+        self.document.last_group()
     }
 
     pub(crate) fn next_group(&mut self) -> u64 {
-        self.groups += 1;
-        self.groups
+        self.document.next_group()
     }
 
     /// The first node no branch points at, which is what `tab` and an arrow
     /// reach for when nothing is selected.
     fn first_root(&self) -> Option<String> {
-        mindmap::roots(&self.canvas, |node| self.kinds.holds(node))
+        mindmap::roots(&self.document.canvas, |node| self.kinds.holds(node))
             .next()
             .map(|root| root.id.clone())
     }
 
     /// What `tab` makes under `parent`, from its kind.
     fn template(&self, parent: &str) -> Option<Node> {
-        let parent = self.canvas.node(parent)?;
+        let parent = self.document.canvas.node(parent)?;
         Some((self.kinds.get(&parent.kind).rules.child)(parent))
     }
 
@@ -772,7 +888,7 @@ impl CanvasEditor {
 
     /// What `shift-1` does: the whole document in view, no closer than 100%.
     pub fn fit(&mut self) {
-        self.show(extent(&self.canvas.nodes), 1.0);
+        self.show(extent(&self.document.canvas.nodes), 1.0);
     }
 
     /// What `shift-2` does: the selection in view.
@@ -780,7 +896,7 @@ impl CanvasEditor {
         let nodes = self
             .selected_nodes()
             .into_iter()
-            .filter_map(|id| self.canvas.node(id));
+            .filter_map(|id| self.document.canvas.node(id));
         self.show(extent(nodes), self.options.selection_zoom);
     }
 
@@ -795,6 +911,25 @@ impl CanvasEditor {
             viewport.width / z,
             viewport.height / z,
         ))
+    }
+
+    /// Frame the document as `opening` says in the first frame the viewport
+    /// is known, in place of centring it. A viewport already known takes it
+    /// at the next frame.
+    pub fn open_with(&mut self, opening: Opening) {
+        self.opening = Some(opening);
+    }
+
+    /// Where the view looks. `None` until the viewport is known.
+    pub fn camera(&self) -> Option<Camera> {
+        let viewport = self.viewport?;
+        Some(Camera {
+            center: (
+                (viewport.width / 2.0 - self.pan.x) / self.zoom,
+                (viewport.height / 2.0 - self.pan.y) / self.zoom,
+            ),
+            zoom: self.zoom,
+        })
     }
 
     /// Pan so canvas point `at` sits in the middle of the view.
@@ -846,12 +981,25 @@ impl CanvasEditor {
     /// a wide tree still shows its root — and bring a node asked for into
     /// view. The view calls it each frame, after [`Self::reflow`].
     pub fn frame(&mut self) {
+        if self.viewport.is_some()
+            && let Some(opening) = self.opening.take()
+        {
+            match opening {
+                Opening::Fit => self.fit(),
+                Opening::At(camera) => {
+                    self.zoom = camera
+                        .zoom
+                        .clamp(self.options.min_zoom, self.options.max_zoom);
+                    self.center_on(camera.center);
+                }
+            }
+        }
         if let Some(viewport) = self
             .viewport
             .filter(|v| !self.touched && self.framed != Some(*v))
         {
             self.framed = Some(viewport);
-            self.pan = match extent(&self.canvas.nodes) {
+            self.pan = match extent(&self.document.canvas.nodes) {
                 None => point(viewport.width / 2.0, viewport.height / 2.0),
                 Some((x0, y0, x1, y1)) => {
                     let z = self.zoom;
@@ -917,6 +1065,7 @@ impl CanvasEditor {
         self.layout = layout;
         if tidy {
             let unpins: Vec<Change> = self
+                .document
                 .canvas
                 .nodes
                 .iter()
@@ -945,21 +1094,27 @@ impl CanvasEditor {
         self.snap = snap;
     }
 
-    /// Show `preview` in place of the document until [`Self::clear_preview`]:
-    /// what a gesture in hand would leave, and what else its drop would do.
     pub(crate) fn set_preview(
         &mut self,
-        preview: Canvas,
+        changes: Vec<Change>,
         pending: Vec<Change>,
         guides: Vec<Guide>,
     ) {
-        self.preview = Some(preview);
+        let preview = self
+            .preview
+            .get_or_insert_with(|| Preview::new(self.document.canvas.clone()));
+        preview.reset(&self.document.canvas);
+        for change in changes {
+            preview.apply(&change);
+        }
         self.preview_containment.take();
+        self.presentation_revision += 1;
         self.preview_stale = true;
         (self.pending, self.guides) = (pending, guides);
     }
 
     pub(crate) fn clear_preview(&mut self) {
+        self.presentation_revision += 1;
         self.preview = None;
         self.preview_containment.take();
         self.pending.clear();
@@ -979,35 +1134,38 @@ impl CanvasEditor {
         let mut changes = Vec::new();
         for (id, height) in measured {
             if let Some(preview) = &mut self.preview
-                && preview.node(&id) != self.canvas.node(&id)
+                && preview.canvas.node(&id) != self.document.canvas.node(&id)
             {
                 // Measured at the size the gesture gave it.
                 if let Some(width) = preview
+                    .canvas
                     .node(&id)
                     .filter(|n| n.height != height)
                     .map(|n| n.width)
                 {
-                    change::apply(
-                        preview,
-                        &Change::Resize {
-                            id,
-                            size: (width, height),
-                        },
-                    );
+                    preview.apply(&Change::Resize {
+                        id,
+                        size: (width, height),
+                    });
                     self.preview_stale = true;
                 }
                 continue;
             }
-            let Some(node) = self.canvas.node(&id).filter(|n| n.height != height) else {
+            let Some(node) = self
+                .document
+                .canvas
+                .node(&id)
+                .filter(|n| n.height != height)
+            else {
                 continue;
             };
             let change = Change::Resize {
                 size: (node.width, height),
                 id,
             };
-            change::apply(&mut self.canvas, &change);
+            self.document.derive(&change);
             if let Some(preview) = &mut self.preview {
-                change::apply(preview, &change);
+                preview.apply(&change);
                 self.preview_stale = true;
             }
             changes.push(change);
@@ -1016,10 +1174,10 @@ impl CanvasEditor {
         let (arrange, kinds) = (self.layout.arrange, &self.kinds);
         let holds = |node: &Node| kinds.holds(node);
         if std::mem::take(&mut self.stale) {
-            let moves = arrange(&self.canvas, held, &holds);
+            let moves = arrange(&self.document.canvas, held, &holds);
             if !moves.is_empty() {
                 let change = Change::MoveNodes { moves };
-                change::apply(&mut self.canvas, &change);
+                self.document.derive(&change);
                 changes.push(change);
             }
         }
@@ -1027,8 +1185,9 @@ impl CanvasEditor {
             && let Some(preview) = &mut self.preview
         {
             self.preview_containment.take();
-            let moves = arrange(preview, held, &holds);
-            change::apply(preview, &Change::MoveNodes { moves });
+            self.presentation_revision += 1;
+            let moves = arrange(&preview.canvas, held, &holds);
+            preview.apply(&Change::MoveNodes { moves });
         }
         if !changes.is_empty() {
             self.containment.take();

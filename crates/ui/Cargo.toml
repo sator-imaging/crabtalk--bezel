@@ -6,7 +6,6 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
@@ -30,6 +29,7 @@ geist-mono = []
 geist-weights = ["geist-sans"]
 
 [dependencies]
+serde_json.workspace = true
 theme.workspace = true
 # Five categories cover every glyph the components paint — disclosure chevrons
 # and sort arrows, the check and alert marks, the search field, the square a
@@ -64,4 +64,4 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 # `TestAppContext` and `Window::simulate_next_frame` — a window and a clock
 # without a display, which is what lets frame counts be asserted.
-gpui = { workspace = true, features = ["test-support"] }
+gpui = { workspace = true, features = ["test-support", "bench-support"] }
